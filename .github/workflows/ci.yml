@@ -89,7 +89,7 @@ jobs:
   unit:
     name: Unit and Fast Checks
     runs-on: ubuntu-latest
-    timeout-minutes: 25
+    timeout-minutes: 45
     needs:
       - compile
       - critical-lint
@@ -147,7 +147,8 @@ jobs:
             --strict-markers \
             --maxfail=1 \
             --tb=short --durations=20 \
-            --timeout=180 --timeout-method=thread
+            --timeout=180 --timeout-method=thread \
+            -n auto --dist loadscope
       - name: Run regression smoke tests
         run: |
           python -m pytest \
