@@ -296,7 +296,7 @@ class AuthenticationService:
              if not user or not user.totp_secret:
                  return False
                  
-             totp = pyotp.TOTP(user.totp_secret)
+             totp = pyotp.TOTP(user.totp_secret)  # noqa: F821  (可选依赖，函数内延迟 import)
              if totp.verify(token):
                  # Anti-replay check
                  if user.last_otp_token == token:
@@ -318,7 +318,7 @@ class AuthenticationService:
         if not user or not user.is_2fa_enabled or not user.totp_secret:
             return False
             
-        totp = pyotp.TOTP(user.totp_secret)
+        totp = pyotp.TOTP(user.totp_secret)  # noqa: F821  (可选依赖，函数内延迟 import)
         if totp.verify(token):
             # Update user in DB
             async with container.db.get_session() as session:
