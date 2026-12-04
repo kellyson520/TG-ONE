@@ -213,6 +213,18 @@ class Settings(BaseSettings):
         ),
     )
 
+    ENTITY_CACHE_WARM_LIMIT: int = Field(
+        default=500,
+        description=(
+            "启动时预热实体缓存的会话条数（0=关闭）。Telethon 解析纯数字 chat_id 需要 access_hash，"
+            "重启后缓存为空时，源自 bot/用户私聊的任务会撞 ValueError: Could not find the input entity"
+        ),
+    )
+    ENTITY_RECOVERY_COOLDOWN_S: int = Field(
+        default=60,
+        description="运行期实体缺失时，两次「拉 dialogs 补缓存」之间的最小间隔秒数（防抖，避免被坏 chat_id 拖死）",
+    )
+
     FORWARD_MAX_BATCH_SIZE: int = Field(default=50)
     FORWARD_MIN_BATCH_SIZE: int = Field(default=2)
     FORWARD_BATCH_CHUNK_SIZE: int = Field(

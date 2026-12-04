@@ -1,7 +1,7 @@
 import asyncio
 import logging
 import random
-from typing import Any, Callable, Awaitable, Dict, Tuple
+from typing import Any, Callable, Awaitable, Dict, Optional, Tuple
 from collections import defaultdict, OrderedDict
 from core.exceptions import TransientError
 from services.network.pid import PIDController
@@ -619,6 +619,47 @@ async def forward_messages_queued(client, source_chat_id, target_chat_id, messag
         return {"sent_ids": list(ids), "failed_ids": {}, "results": res}
     return res
 
+_ENTITY_WARM_LOCK: Optional[asyncio.Lock] = None
+_ENTITY_WARM_LAST_TS: float = 0.0
+
+
+def _is_entity_cache_miss(exc: BaseException) -> bool:
+    """Telethon 拿不到 access_hash 时的报错特征。"""
+    return "Could not find the input entity" in str(exc)
+
+
+async def _warm_entities_once(client) -> bool:
+    """拉一遍 dialogs 把实体写进 session（带进程内冷却，避免被坏 chat_id 反复触发）。
+
+    Returns:
+        True 表示刚补过缓存（可以重试一次），False 表示处于冷却期（不要重试）
+    """
+    global _ENTITY_WARM_LOCK, _ENTITY_WARM_LAST_TS
+    if _ENTITY_WARM_LOCK is None:
+        _ENTITY_WARM_LOCK = asyncio.Lock()
+
+    cooldown = float(getattr(settings, "ENTITY_RECOVERY_COOLDOWN_S", 60) or 0)
+    limit = int(getattr(settings, "ENTITY_CACHE_WARM_LIMIT", 500) or 0)
+    if limit <= 0:
+        return False
+
+    async with _ENTITY_WARM_LOCK:
+        now = time.monotonic()
+        if now - _ENTITY_WARM_LAST_TS < cooldown:
+            logger.debug("实体缓存补偿处于冷却期（%.1fs 前刚补过）", now - _ENTITY_WARM_LAST_TS)
+            return False
+        _ENTITY_WARM_LAST_TS = now
+        try:
+            served = 0
+            async for _ in client.iter_dialogs(limit=limit):
+                served += 1
+            logger.info("实体缓存补偿完成: %d 个会话", served)
+            return True
+        except Exception as e:
+            logger.warning("实体缓存补偿失败: %s: %s", type(e).__name__, e)
+            return False
+
+
 async def get_messages_queued(client, chat_id, ids=None, **kwargs):
     """
     带队列控制的消息获取。
@@ -628,20 +669,16 @@ async def get_messages_queued(client, chat_id, ids=None, **kwargs):
         try:
             return await client.get_messages(chat_id, ids=ids, **kwargs)
         except ValueError as e:
-            # 捕获 Telethon 实体缺失错误
-            if "Could not find the input entity" in str(e):
-                logger.info(f"Entities cache miss for {chat_id}, attempting to resolve via get_entity...")
-                try:
-                    # 获取实体详情（会尝试通过 API 获取并更新缓存）
-                    await client.get_entity(chat_id)
-                    # 再次尝试获取消息
-                    return await client.get_messages(chat_id, ids=ids, **kwargs)
-                except Exception as ex:
-                    logger.error(f"Failed to resolve entity for {chat_id}: {ex}")
-                    if _is_retryable_queue_error(ex):
-                        raise
-                    raise e # 抛出原始的 ValueError
-            raise e
+            if not _is_entity_cache_miss(e):
+                raise
+            # 旧的"恢复"是调 client.get_entity(chat_id) —— 对纯数字 user_id 同样会抛
+            # 同一个 ValueError（没有 access_hash 就解析不出来），等于没修。
+            # 真正的补法是把会话列表拉一遍，让 Telethon 把 access_hash 写进 session。
+            logger.info("实体缓存缺失 chat=%s，拉一遍会话列表补齐 access_hash", chat_id)
+            warmed = await _warm_entities_once(client)
+            if not warmed:
+                raise
+            return await client.get_messages(chat_id, ids=ids, **kwargs)
         except Exception as e:
             raise e
 
