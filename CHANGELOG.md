@@ -1,3 +1,28 @@
+## 📅 2026-12-04 更新摘要
+
+### 🚀 v1.3.2: 批量转发按条记账 + 混合模式拆批 + 背压阈值配置化 (Batch Forward Correctness)
+- **核心修复 (Core Fix)**:
+    - **伪批量 → 真批量记账**: `SenderMiddleware._execute_send` 原来以 `primary_ctx` 代表整批 —— 模式判定、`FORWARD_SUCCESS` 事件、去重提交、转发记录、源消息清理全部只对第一条生效。批量放大后表现为：规则日志/统计少报 N-1 条、去重库只进 1 条（下次重复转发）、源消息只删 1 条。现改为**按 ctx 逐条记账**，事件数 == 消息数 == rule_logs 行数。
+    - **混合模式拆批（内容安全）**: 一个缓冲区里可以同时有「命中关键词替换」和「原样转发」的消息，旧逻辑用 primary 判定会把整批按同一模式发送 —— 改写过的内容可能被原样转发（泄漏），原样消息可能被改写。现按 `(ctx, rule)` 逐条求值模式，按相册单元切分、相邻同模式合并成 run，相册内任一成员判 copy 则整组 copy（防泄漏）。
+    - **copy 模式静默丢消息**: 非相册的多条 copy 原来只发 primary，其余 N-1 条被静默丢弃且无失败记录。现每个 copy 单元各发一次。
+    - **共享 flush future 引发的重复转发**: 批量回调一抛异常，同一批 N 个任务会一起重排、一起重发已成功的部分。现发送结果按 `(ctx, rule)` 写回 metadata，单个任务只按自己的结果决定重试/失败。
+    - **降级路径不再伪造成功**: 批量失败降级逐条时，失败的 id 原来只 `logger.warning` 一句就 return（sender 当作成功 → 任务 completed 但消息没发出去）。现返回 `failed_ids` 并逐条标记失败、精确登记 `failed_rules` 供去重锁回滚。
+    - **`PermanentError` 未被导入**: `middlewares/sender.py` 使用了 `PermanentError` 却没 import，永久性发送错误会变成 `NameError`（掩盖真实原因）。
+- **批量 API (Batch API)**:
+    - **按块切分**: `forward_messages_batch` 单请求 id 数超过 Telegram 硬上限 100 会被整批 400（一条都不发）。新增 `FORWARD_BATCH_CHUNK_SIZE`（默认 50，夹在 1..100）自动切块。
+    - **`random_id` 确定性派生**: 原 `secrets.randbits(63)` 每次重试都重生，服务端 dedupe 失效 → 目标频道出现重复消息。改为按 `(to_peer, message_id)` 派生，重试幂等，且可用于回包对账。
+    - **话题规则拿不到批量**: 批量函数不接受 `message_thread_id`，透传会 TypeError 被当成「批量失败」静默降级成逐条。现映射到 `top_msg_id`，并把 kwargs 收敛到受支持集合。
+    - **顺序保持**: `list(set(...)) + sort()` 改为 `dict.fromkeys(...)` —— 去重且不打乱到达顺序（相册连续性依赖顺序）。
+- **配置 (Config)**:
+    - `ENABLE_BATCH_FORWARD_API` 增加 `AliasChoices` 兼容历史键 `FORWARD_ENABLE_BATCH_API`（该键此前被 `extra='ignore'` 静默丢弃，线上迟迟改不动批量开关）。
+    - 新增 `HISTORY_BACKPRESSURE_MAX_PENDING/CHECK_INTERVAL/PAUSE_THRESHOLD/RESUME_THRESHOLD`（原先硬编码 1000/100/0.8/0.5），并做地板与阈值收敛（`check_interval=0` 会 ZeroDivision）。
+    - `SMART_BUFFER_MAX_BATCH` / `FORWARD_BATCH_CHUNK_SIZE` 收敛到 1..100；`model_config` 增加 `populate_by_name=True`。
+- **可观测 (Observability)**:
+    - 批量发送日志打印块数与被夹取后的 chunk 大小；降级路径逐条打点，便于事后区分「批量有问题」与「目标端限流」。
+- **验证 (Verify)**:
+    - 新增 `tests/unit/middlewares/test_sender_batch.py`、`tests/unit/services/test_queue_service_batch.py`、`tests/unit/services/test_session_history_backpressure.py`、`tests/unit/core/test_settings_batch_alias.py`，覆盖逐条记账、混批拆模式、相册原子性、部分失败降级、切块与 `random_id` 幂等、配置别名与收敛。
+    - 相关子集 60 例全绿（`middlewares/` + `smart_buffer` + `queue_service_batch` + `session_history_backpressure` + `settings_batch_alias`）。
+
 ## 📅 2026-03-18 更新摘要
 
 ### 🚀 v1.3.1: 应用日志审计性能漏洞全面修复 (Adaptive Noise Learning & API Circuit Breaker)
