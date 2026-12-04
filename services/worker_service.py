@@ -502,19 +502,27 @@ class WorkerService:
         all_related_tasks, log
     ):
         """Route a task (with fetched messages) to the appropriate handler."""
+        # handler 内部已把「重试 / 失败」自己处理掉了（reschedule / fail 已落库），
+        # 因此必须靠返回值判断要不要标完成 —— 原来这里无条件 _complete_group，
+        # 导致瞬态失败的任务先 reschedule 再被标成 completed（消息没发出去却记成功）。
         if task.task_type == "process_message":
-            await self._execute_process_message(
+            ok = await self._execute_process_message(
                 task, payload, chat_id, primary_message,
                 valid_messages, grouped_id, group_tasks, all_related_tasks, log
             )
         elif task.task_type == "download_file":
-            await self._execute_download_file(
+            ok = await self._execute_download_file(
                 task, chat_id, primary_message, all_related_tasks, log
             )
         elif task.task_type == "manual_download":
-            await self._execute_manual_download(
+            ok = await self._execute_manual_download(
                 task, payload, primary_message, all_related_tasks, log
             )
+        else:
+            ok = True
+
+        if not ok:
+            return
 
         # 任务成功
         await self._complete_group(all_related_tasks)
@@ -550,14 +558,15 @@ class WorkerService:
             await self.pipeline.execute(ctx)
         except FloodWaitException as e:
             await self._retry_group(all_related_tasks, e, log)
-            return
+            return False
         except TransientError as e:
             await self._retry_group(all_related_tasks, e, log)
-            return
+            return False
         except PermanentError as e:
             log.error("task_permanent_error", error=str(e), error_type="Permanent")
             await self._fail_group(all_related_tasks, str(e))
-            return
+            return False
+        return True
 
     # ------------------------------------------------------------------
     # Helper: download_file task
@@ -569,21 +578,22 @@ class WorkerService:
         if not self.downloader:
             log.error("downloader_not_initialized")
             await self._fail_group(all_related_tasks, "Downloader not initialized")
-            return
+            return False
 
         sub_folder = str(chat_id)
         try:
             await self.downloader.push_to_queue(primary_message, sub_folder)
         except FloodWaitException as e:
             await self._retry_group(all_related_tasks, e, log)
-            return
+            return False
         except TransientError as e:
             await self._retry_group(all_related_tasks, e, log)
-            return
+            return False
         except PermanentError as e:
             log.error("task_permanent_error", error=str(e), error_type="Permanent")
             await self._fail_group(all_related_tasks, str(e))
-            return
+            return False
+        return True
 
     # ------------------------------------------------------------------
     # Helper: manual_download task (with optional forwarding)
@@ -617,14 +627,15 @@ class WorkerService:
                     log.error(f"manual_forward_failed", target_id=target_id, error=str(e))
         except FloodWaitException as e:
             await self._retry_group(all_related_tasks, e, log)
-            return
+            return False
         except TransientError as e:
             await self._retry_group(all_related_tasks, e, log)
-            return
+            return False
         except PermanentError as e:
             log.error("task_permanent_error", error=str(e), error_type="Permanent")
             await self._fail_group(all_related_tasks, str(e))
-            return
+            return False
+        return True
 
     # ------------------------------------------------------------------
     # Helper: unified exception handling for the outer try/except

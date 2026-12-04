@@ -89,7 +89,7 @@ jobs:
   unit:
     name: Unit and Fast Checks
     runs-on: ubuntu-latest
-    timeout-minutes: 25
+    timeout-minutes: 45
     needs:
       - compile
       - critical-lint
@@ -127,6 +127,11 @@ jobs:
             tests/unit/handlers/commands/test_hotword_commands.py \
             tests/unit/handlers/button/strategies/test_hotword_strategy.py \
             tests/unit/middlewares/test_sender.py \
+            tests/unit/middlewares/test_sender_batch.py \
+            tests/unit/services/test_queue_service_batch.py \
+            tests/unit/services/test_queue_service_entity_recovery.py \
+            tests/unit/services/test_session_history_backpressure.py \
+            tests/unit/core/test_settings_batch_alias.py \
             tests/unit/services/test_smart_buffer.py \
             tests/unit/services/test_forward_log_writer.py \
             tests/unit/services/test_queue_service_cache_limits.py \
@@ -142,7 +147,9 @@ jobs:
             -m "not stress and not slow" \
             --strict-markers \
             --maxfail=1 \
-            --tb=short --durations=20
+            --tb=short --durations=20 \
+            --timeout=180 --timeout-method=thread \
+            -n auto --dist loadscope
       - name: Run regression smoke tests
         run: |
           python -m pytest \

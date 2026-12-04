@@ -3,6 +3,7 @@ Telegram API 优化工具模块
 提供高效的API调用方法来替代传统的低效实现
 """
 
+import hashlib
 import secrets
 
 import logging
@@ -23,7 +24,7 @@ from telethon.tl.types import (
     InputMessagesFilterVoice,
     Message,
 )
-from typing import Any, Dict, List, Union
+from typing import Any, Dict, List, Optional, Union
 
 logger = logging.getLogger(__name__)
 
@@ -262,6 +263,18 @@ class TelegramAPIOptimizer:
             logger.error(f"快速获取媒体信息失败: {str(e)}")
             return {}
 
+    @staticmethod
+    def _deterministic_random_id(to_peer: Union[int, str], message_id: int) -> int:
+        """按 (目标, 消息ID) 确定性派生 random_id，取值落在有符号 int64 的 [0, 2^63-1]。
+
+        为什么不用 secrets.randbits：重试（smart_retry 3 次 + worker 重排队）会重新生成
+        random_id，服务端 dedupe 失效 → 目标频道出现重复消息，回溯场景无法自动回滚。
+        确定性派生让「同一 (目标, 消息) 的重发」天然幂等，同时还能拿它去回包
+        UpdateMessageID.random_id 里做对账（哪些 id 真的落了）。
+        """
+        payload = f"{to_peer}:{message_id}".encode()
+        return int.from_bytes(hashlib.blake2b(payload, digest_size=8).digest(), "big") & 0x7FFF_FFFF_FFFF_FFFF
+
     async def forward_messages_batch(
         self,
         client,
@@ -271,50 +284,67 @@ class TelegramAPIOptimizer:
         silent: bool = False,
         background: bool = False,
         with_my_score: bool = True,
+        message_thread_id: Optional[int] = None,
+        chunk_size: Optional[int] = None,
     ) -> Any:
         """
-        批量转发消息
+        批量转发消息（按 chunk_size 自动切块，单请求 id 数硬顶 100）
 
         Args:
             client: Telegram客户端
             from_peer: 源聊天
             to_peer: 目标聊天
-            message_ids: 消息ID列表
+            message_ids: 消息ID列表（允许 >100，内部切块）
             silent: 静默发送
             background: 后台发送
             with_my_score: 带分数
+            message_thread_id: 目标话题 ID（映射到 top_msg_id；原先不接收这个参数，
+                导致话题规则在 queue_service 里 TypeError 后被静默降级成逐条发送）
+            chunk_size: 单请求 id 数，默认取 settings.FORWARD_BATCH_CHUNK_SIZE，且夹在 1..100
 
         Returns:
-            转发结果
+            单块时返回该块结果；多块时返回结果列表
         """
         try:
             if not message_ids:
                 return None
 
-            # 生成随机ID - 确保在有符号64位整数范围内
-            # Telegram API要求random_id为有符号64位整数：-2^63 到 2^63-1
-            random_ids = []
-            for _ in message_ids:
-                # 生成范围在 0 到 2^63-1 的随机数
-                random_id = secrets.randbits(63)
-                random_ids.append(random_id)
+            ids = [int(m) for m in message_ids]
+            limit = chunk_size
+            if limit is None:
+                try:
+                    from core.config import settings as _settings
+                    limit = int(getattr(_settings, "FORWARD_BATCH_CHUNK_SIZE", 50) or 50)
+                except Exception:
+                    limit = 50
+            limit = max(1, min(int(limit), 100))
 
-            logger.info(f"批量转发 {len(message_ids)} 条消息: {from_peer} → {to_peer}")
-
-            result = await client(
-                ForwardMessagesRequest(
-                    from_peer=from_peer,
-                    to_peer=to_peer,
-                    id=message_ids,
-                    silent=silent,
-                    background=background,
-                    with_my_score=with_my_score,
-                    random_id=random_ids,
-                )
+            chunks = [ids[i:i + limit] for i in range(0, len(ids), limit)]
+            logger.info(
+                f"批量转发 {len(ids)} 条消息: {from_peer} → {to_peer} "
+                f"（{len(chunks)} 块，每块 ≤{limit}）"
             )
 
-            logger.info(f"批量转发完成: {len(message_ids)} 条消息")
-            return result
+            results = []
+            for idx, chunk in enumerate(chunks, 1):
+                # Telegram 要求 random_id 与 id 等长且一一对应；确定性派生保证重试幂等
+                random_ids = [self._deterministic_random_id(to_peer, mid) for mid in chunk]
+                result = await client(
+                    ForwardMessagesRequest(
+                        from_peer=from_peer,
+                        to_peer=to_peer,
+                        id=chunk,
+                        silent=silent,
+                        background=background,
+                        with_my_score=with_my_score,
+                        random_id=random_ids,
+                        top_msg_id=message_thread_id,
+                    )
+                )
+                results.append(result)
+                logger.info(f"批量转发完成: 第 {idx}/{len(chunks)} 块，{len(chunk)} 条消息")
+
+            return results[0] if len(results) == 1 else results
 
         except Exception as e:
             logger.error(f"批量转发失败: {str(e)}")

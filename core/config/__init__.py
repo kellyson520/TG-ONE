@@ -1,4 +1,4 @@
-from pydantic import Field, field_validator
+from pydantic import AliasChoices, Field, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 from functools import lru_cache
 from typing import Optional, List, Any, Union
@@ -204,10 +204,36 @@ class Settings(BaseSettings):
     
     ENABLE_KEYWORD_SEARCH_API: bool = Field(default=True)
     ENABLE_MEDIA_INFO_OPTIMIZATION: bool = Field(default=True)
-    ENABLE_BATCH_FORWARD_API: bool = Field(default=True)
-    
+    ENABLE_BATCH_FORWARD_API: bool = Field(
+        default=True,
+        validation_alias=AliasChoices("ENABLE_BATCH_FORWARD_API", "FORWARD_ENABLE_BATCH_API"),
+        description=(
+            "转发批量 API 开关。规范键 ENABLE_BATCH_FORWARD_API；"
+            "兼容历史键 FORWARD_ENABLE_BATCH_API（线上 .env 曾用此键，早期被 extra='ignore' 静默丢弃）"
+        ),
+    )
+
+    ENTITY_CACHE_WARM_LIMIT: int = Field(
+        default=500,
+        description=(
+            "启动时预热实体缓存的会话条数（0=关闭）。Telethon 解析纯数字 chat_id 需要 access_hash，"
+            "重启后缓存为空时，源自 bot/用户私聊的任务会撞 ValueError: Could not find the input entity"
+        ),
+    )
+    ENTITY_RECOVERY_COOLDOWN_S: int = Field(
+        default=60,
+        description="运行期实体缺失时，两次「拉 dialogs 补缓存」之间的最小间隔秒数（防抖，避免被坏 chat_id 拖死）",
+    )
+
     FORWARD_MAX_BATCH_SIZE: int = Field(default=50)
     FORWARD_MIN_BATCH_SIZE: int = Field(default=2)
+    FORWARD_BATCH_CHUNK_SIZE: int = Field(
+        default=50,
+        description=(
+            "单次 ForwardMessagesRequest 携带的 id 数。Telegram 硬上限 100（超出整批 400、一条都不发），"
+            "工程上限建议 ≤50：失败代价减半，消息预算不变"
+        ),
+    )
     
     MEDIA_SAMPLE_SIZE: int = Field(default=1024)
     ENABLE_MEDIA_CACHE: bool = Field(default=True)
@@ -236,7 +262,10 @@ class Settings(BaseSettings):
     )
     SMART_BUFFER_MAX_BATCH: int = Field(
         default=10,
-        description="单次聚合消息最大数量 (通常 10 为 Telegram 媒体组上限)"
+        description=(
+            "单次聚合消息最大数量。语义是「一次 ForwardMessagesRequest 的 id 数上限」（硬顶 100），"
+            "媒体组完整性由 sender 侧 album 合并保证，不靠这个旋钮"
+        )
     )
 
     # === 流量控制与节流 ===
@@ -324,6 +353,23 @@ class Settings(BaseSettings):
     HISTORY_POWER_SAVE: bool = Field(default=False)
     HISTORY_SMART_ADAPT: bool = Field(default=True)
     HISTORY_QUEUE_SIZE: int = Field(default=500)
+
+    # 历史回溯的背压闸门（原先硬编码在 services/session_history.py 里：1000/100/0.8/0.5）。
+    # 口径：max_pending 是 task_queue 里 status='pending' 的**任务行数**，而历史任务是
+    # 一条消息一行，所以它等价于「允许多少条消息在途」，与 SMART_BUFFER_MAX_BATCH（每批条数）
+    # 是两条正交的闸门。
+    HISTORY_BACKPRESSURE_MAX_PENDING: int = Field(
+        default=1000, description="历史任务允许的在途 pending 条数上限（越大灌得越猛）"
+    )
+    HISTORY_BACKPRESSURE_CHECK_INTERVAL: int = Field(
+        default=100, description="每处理 N 条检查一次 pending 水位（1 表示每条都查）"
+    )
+    HISTORY_BACKPRESSURE_PAUSE_THRESHOLD: float = Field(
+        default=0.8, description="pending 达到 max_pending 的该比例时暂停灌入"
+    )
+    HISTORY_BACKPRESSURE_RESUME_THRESHOLD: float = Field(
+        default=0.5, description="pending 回落到该比例以下时恢复灌入"
+    )
     
     # === 用户与备份配置 ===
     USER_ID: Optional[int] = Field(default=None)
@@ -789,6 +835,7 @@ class Settings(BaseSettings):
         env_file=".env",
         env_file_encoding="utf-8",
         case_sensitive=True,
+        populate_by_name=True,
         extra="ignore",
         frozen=False,  # 允许在运行时修改配置
         title="应用配置",
@@ -833,6 +880,64 @@ class Settings(BaseSettings):
     def ensure_absolute_path(cls, v: Path) -> Path:
         """确保所有路径都是绝对路径"""
         return v.resolve()
+
+    @field_validator(
+        "SMART_BUFFER_MAX_BATCH",
+        "FORWARD_BATCH_CHUNK_SIZE",
+        mode="after",
+    )
+    @classmethod
+    def clamp_batch_sizes(cls, v: int, info) -> int:
+        """批大小必须落在 1..100：0 会造成永不发车/ZeroDivision，>100 会被 Telegram 整批 400。
+
+        收身而不是抛错 —— 启动期 ValidationError 比「配置写错但仍能跑」危害大得多。
+        """
+        try:
+            n = int(v)
+        except (TypeError, ValueError):
+            n = 10
+        if n < 1:
+            logger.warning(f"{info.field_name}={v} 非法（<1），收敛为 1")
+            return 1
+        if n > 100:
+            logger.warning(f"{info.field_name}={v} 超过 Telegram 单请求 100 id 上限，收敛为 100")
+            return 100
+        return n
+
+    @field_validator(
+        "HISTORY_BACKPRESSURE_MAX_PENDING",
+        "HISTORY_BACKPRESSURE_CHECK_INTERVAL",
+        mode="after",
+    )
+    @classmethod
+    def floor_positive_ints(cls, v: int, info) -> int:
+        """背压的两个整数参数必须有地板：check_interval=0 会让 `% 0` 直接 ZeroDivisionError。"""
+        try:
+            n = int(v)
+        except (TypeError, ValueError):
+            return 1
+        if n < 1:
+            logger.warning(f"{info.field_name}={v} 非法（<1），收敛为 1")
+            return 1
+        return n
+
+    @field_validator(
+        "HISTORY_BACKPRESSURE_PAUSE_THRESHOLD",
+        "HISTORY_BACKPRESSURE_RESUME_THRESHOLD",
+        mode="after",
+    )
+    @classmethod
+    def normalize_thresholds(cls, v: float) -> float:
+        """阈值收敛到 (0, 1]。resume >= pause 的组合在 BackpressureController 里会算出负等待。"""
+        try:
+            f = float(v)
+        except (TypeError, ValueError):
+            return 0.5
+        if f <= 0:
+            return 0.1
+        if f > 1:
+            return 1.0
+        return f
 
     @field_validator("ARCHIVE_ROOT", "BLOOM_ROOT", mode="after")
     @classmethod

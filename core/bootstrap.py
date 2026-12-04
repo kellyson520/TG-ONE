@@ -178,6 +178,37 @@ class Bootstrap:
         me_bot = await self.bot_client.get_me()
         logger.info(f'机器人客户端已启动: {me_bot.first_name} (@{me_bot.username})')
 
+        await self._warm_entity_cache()
+
+    async def _warm_entity_cache(self) -> None:
+        """预热实体缓存：把会话列表拉一遍，补全 user/bot 的 access_hash。
+
+        Telethon 对「纯数字 chat_id」必须先有 access_hash 才能解析成 Peer，
+        否则抛 ValueError: Could not find the input entity。库里存着 bot 私聊或
+        用户私聊作为来源的任务（如「拼车小助手」这类 bot），重启后缓存是空的，
+        第一条任务必然撞这个错；拉一遍 dialogs 即可补齐（实测 get_input_entity
+        在拉 dialogs 前失败、之后成功）。
+        """
+        limit = int(getattr(settings, "ENTITY_CACHE_WARM_LIMIT", 0) or 0)
+        # 启动早期的 logger 还没提到 INFO（实测这段 INFO 会被丢掉），所以同时 print 到控制台
+        if limit <= 0:
+            print("[ENTITY] 实体缓存预热已关闭 (ENTITY_CACHE_WARM_LIMIT=0)", flush=True)
+            logger.info("实体缓存预热已关闭 (ENTITY_CACHE_WARM_LIMIT=0)")
+            return
+        try:
+            started = asyncio.get_running_loop().time()
+            count = 0
+            async for _ in self.user_client.iter_dialogs(limit=limit):
+                count += 1
+            elapsed = asyncio.get_running_loop().time() - started
+            msg = "实体缓存预热完成: %d 个会话，耗时 %.1fs" % (count, elapsed)
+            print("[ENTITY] " + msg, flush=True)
+            logger.info(msg)
+        except Exception as e:
+            # 预热失败不能阻断启动：运行时还有 queue_service 的按需补偿
+            print("[ENTITY] 实体缓存预热失败（不影响启动）: %s: %s" % (type(e).__name__, e), flush=True)
+            logger.warning("实体缓存预热失败（不影响启动）: %s: %s", type(e).__name__, e)
+
     async def _init_optimizations(self) -> None:
         # API 优化器
         try:

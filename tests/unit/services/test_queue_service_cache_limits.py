@@ -310,10 +310,25 @@ async def test_retryable_network_error_exhaustion_raises_transient(monkeypatch):
 
 
 async def test_get_messages_entity_recovery_propagates_flood_wait(monkeypatch):
+    """实体补偿途中被限流，必须上抛 FloodWait 让队列退避（不能吞成"补偿失败"）。
+
+    补偿手段已从 client.get_entity（对纯数字 id 无效）改成拉 dialogs 补 access_hash，
+    所以这里让 iter_dialogs 抛 FloodWait。
+    """
+    from services import queue_service as qs
+
     monkeypatch.setattr("services.queue_service.asyncio.sleep", AsyncMock())
+    qs._ENTITY_WARM_LAST_TS = 0.0
+    qs._ENTITY_WARM_LOCK = None
+
     client = AsyncMock()
     client.get_messages.side_effect = ValueError("Could not find the input entity for Peer")
-    client.get_entity.side_effect = FloodWaitException(9)
+
+    async def _flooding_dialogs(limit=None):
+        raise FloodWaitException(9)
+        yield  # pragma: no cover
+
+    client.iter_dialogs = _flooding_dialogs
 
     with pytest.raises(FloodWaitException):
         await get_messages_queued(client, 12345, ids=[1])
