@@ -29,13 +29,24 @@ def _patch_worker_settings(monkeypatch, **overrides):
     return fake_settings
 
 
-def test_worker_memory_thresholds_scale_down_on_small_vps(monkeypatch):
+def test_worker_memory_thresholds_come_from_resolver(monkeypatch):
+    """只验证 WorkerService 与阈值解析器的接线，不验证解析算法本身。
+
+    原用例断言 `mem_warning < 512`（配置 512 / 总量 1GB），但解析器对配置值有
+    「落在总量 50%~95% 才采信」的规则，512 正好等于 50% 被原样采信 —— 断言等于
+    在赌边界，CI 一跑就 `assert 512 < 512`。解析算法由
+    tests/unit/core/helpers/test_memory_policy.py 覆盖，这里只钉住接线。
+    """
     _patch_worker_settings(
         monkeypatch,
         MEMORY_WARNING_THRESHOLD_MB=512,
         MEMORY_CRITICAL_THRESHOLD_MB=1024,
     )
-    monkeypatch.setattr(psutil, "virtual_memory", lambda: SimpleNamespace(total=1024 * 1024 * 1024))
+    monkeypatch.setattr(
+        worker_module,
+        "resolve_process_memory_thresholds",
+        lambda warn, crit: (111, 222),
+    )
 
     worker = WorkerService(
         client=MagicMock(),
@@ -43,9 +54,7 @@ def test_worker_memory_thresholds_scale_down_on_small_vps(monkeypatch):
         pipeline=MagicMock(),
     )
 
-    assert worker.mem_warning < 512
-    assert worker.mem_critical < 1024
-    assert worker.mem_critical > worker.mem_warning
+    assert (worker.mem_warning, worker.mem_critical) == (111, 222)
 
 
 def test_get_performance_stats_logs_memory_probe_failure(monkeypatch, caplog):
@@ -311,6 +320,63 @@ async def test_manual_download_forward_transient_error_retries_task(monkeypatch)
 
     repo.reschedule.assert_awaited_once()
     repo.complete.assert_not_awaited()
+    repo.fail.assert_not_awaited()
+
+
+async def test_process_message_transient_error_does_not_mark_complete(monkeypatch):
+    """管线抛瞬态错误时必须只重排、不标完成。
+
+    回归点：_dispatch_fetched_task 原来在 handler 返回后**无条件** _complete_group，
+    而 handler 已经把瞬态错误转成 reschedule —— 任务于是既被重排又被标 completed，
+    消息没发出去却记成功（与 sender 层「伪造成功」同一类病）。
+    """
+    _patch_worker_settings(monkeypatch, MAX_RETRIES=3)
+    import core.helpers.id_utils as id_utils
+
+    repo = SimpleNamespace(reschedule=AsyncMock(), fail=AsyncMock(), complete=AsyncMock())
+    pipeline = SimpleNamespace(execute=AsyncMock(side_effect=TransientError("temporary pipeline failure")))
+    worker = WorkerService(client=MagicMock(), task_repo=repo, pipeline=pipeline)
+    message = SimpleNamespace(id=200, text="caption")
+    task = SimpleNamespace(
+        id=42,
+        attempts=0,
+        task_type="process_message",
+        task_data='{"chat_id": 100, "message_id": 200}',
+        rule_id=None,
+    )
+    monkeypatch.setattr(id_utils, "get_display_name_async", AsyncMock(return_value="source"))
+    monkeypatch.setattr(worker_module, "get_messages_queued", AsyncMock(return_value=message))
+
+    await worker._process_task_safely(task, MagicMock())
+
+    repo.reschedule.assert_awaited_once()
+    repo.complete.assert_not_awaited()
+    repo.fail.assert_not_awaited()
+
+
+async def test_process_message_success_still_marks_complete(monkeypatch):
+    """对照组：成功路径必须照旧标完成（别把修复写成「永远不完成」）。"""
+    _patch_worker_settings(monkeypatch, MAX_RETRIES=3)
+    import core.helpers.id_utils as id_utils
+
+    repo = SimpleNamespace(reschedule=AsyncMock(), fail=AsyncMock(), complete=AsyncMock())
+    pipeline = SimpleNamespace(execute=AsyncMock())
+    worker = WorkerService(client=MagicMock(), task_repo=repo, pipeline=pipeline)
+    message = SimpleNamespace(id=201, text="caption")
+    task = SimpleNamespace(
+        id=43,
+        attempts=0,
+        task_type="process_message",
+        task_data='{"chat_id": 100, "message_id": 201}',
+        rule_id=None,
+    )
+    monkeypatch.setattr(id_utils, "get_display_name_async", AsyncMock(return_value="source"))
+    monkeypatch.setattr(worker_module, "get_messages_queued", AsyncMock(return_value=message))
+
+    await worker._process_task_safely(task, MagicMock())
+
+    repo.complete.assert_awaited_once()
+    repo.reschedule.assert_not_awaited()
     repo.fail.assert_not_awaited()
 
 
