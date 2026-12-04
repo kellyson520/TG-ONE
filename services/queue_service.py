@@ -525,10 +525,23 @@ async def send_file_queued(client, target_chat_id, file, **kwargs):
         lambda: client.send_file(target_chat_id, file, **kwargs),
         handle_flood_wait_sleep=handle_flood_wait_sleep,
     )
+_BATCH_KWARGS = ("silent", "background", "with_my_score")
+
+
 async def forward_messages_queued(client, source_chat_id, target_chat_id, messages, **kwargs):
-    use_batch = settings.ENABLE_BATCH_FORWARD_API
+    """转发（自动选择批量 / 单条）。
+
+    新增两个显式参数（从 kwargs 里剥，不污染下游）：
+      message_thread_id: 目标话题 ID → top_msg_id（原先透传进 api_optimizer 会 TypeError，
+          被当成「批量失败」静默降级成逐条，话题规则因此从没走过批量）
+      return_details: True 时返回 {"sent_ids": [...], "failed_ids": {id: err}, "results": [...]}，
+          供 sender 按条记账；False 时保持旧返回值（兼容既有调用方）
+    """
+    return_details = bool(kwargs.pop("return_details", False))
+    message_thread_id = kwargs.pop("message_thread_id", None)
+    batch_kwargs = {k: v for k, v in kwargs.items() if k in _BATCH_KWARGS}
     handle_flood_wait_sleep = _pop_handle_flood_wait_sleep(kwargs)
-    
+
     # 获取消息 ID 列表供批量使用
     if isinstance(messages, int):
         ids = [messages]
@@ -538,43 +551,73 @@ async def forward_messages_queued(client, source_chat_id, target_chat_id, messag
         ids = [m.id if hasattr(m, 'id') else m for m in messages]
     else:
         ids = [messages]
+    # 去重但保持到达顺序（原来用 set 会打乱顺序，相册连续性靠顺序）
+    ids = list(dict.fromkeys(int(i) for i in ids))
+
+    sent_ids: list = []
+    failed_ids: dict = {}
+    results: list = []
+
+    use_batch = settings.ENABLE_BATCH_FORWARD_API
 
     if use_batch and len(ids) > 1:
         from services.network.telegram_api_optimizer import api_optimizer
         try:
-            return await telegram_queue_service.run_guarded_operation(
-                target_chat_id, source_chat_id, "ForwardBatch", 
-                lambda: api_optimizer.forward_messages_batch(client, source_chat_id, target_chat_id, ids, **kwargs),
+            res = await telegram_queue_service.run_guarded_operation(
+                target_chat_id, source_chat_id, "ForwardBatch",
+                lambda: api_optimizer.forward_messages_batch(
+                    client, source_chat_id, target_chat_id, ids,
+                    message_thread_id=message_thread_id, **batch_kwargs
+                ),
                 handle_flood_wait_sleep=handle_flood_wait_sleep,
             )
+            sent_ids = list(ids)
+            results = res
+            if return_details:
+                return {"sent_ids": sent_ids, "failed_ids": {}, "results": res}
+            return res
         except Exception as e:
             if _is_retryable_queue_error(e):
+                # 限流/熔断必须整批抛出：拆成 N 次单条只会把限流放大 N 倍
                 raise
             logger.warning(f"Batch forward failed, falling back to individual calls: {e}")
-            # Fallback to individual
-            results = []
+            # 整批失败 → 逐条重试，且**逐条记录**（旧实现只 log 一句就 return，等于伪造成功）
             for msg_id in ids:
                 try:
-                    res = await telegram_queue_service.run_guarded_operation(
-                        target_chat_id, source_chat_id, "ForwardSingle", 
-                        lambda m=msg_id: client.forward_messages(target_chat_id, m, from_peer=source_chat_id, **kwargs),
+                    single_kwargs = dict(batch_kwargs)
+                    if message_thread_id:
+                        single_kwargs["reply_to"] = message_thread_id
+                    res_one = await telegram_queue_service.run_guarded_operation(
+                        target_chat_id, source_chat_id, "ForwardSingle",
+                        lambda m=msg_id: client.forward_messages(
+                            target_chat_id, m, from_peer=source_chat_id, **single_kwargs),
                         handle_flood_wait_sleep=handle_flood_wait_sleep,
                     )
-                    results.append(res)
+                    results.append(res_one)
+                    sent_ids.append(msg_id)
                 except Exception as ex:
                     if _is_retryable_queue_error(ex):
                         raise
+                    failed_ids[msg_id] = f"{type(ex).__name__}: {ex}"
                     logger.warning(f"Failed to forward message {msg_id} during fallback: {ex}")
+            if return_details:
+                return {"sent_ids": sent_ids, "failed_ids": failed_ids, "results": results}
             return results
 
     # 单条转发或不启用批量
-    return await telegram_queue_service.run_guarded_operation(
+    single_kwargs = dict(batch_kwargs)
+    if message_thread_id:
+        single_kwargs["reply_to"] = message_thread_id
+    res = await telegram_queue_service.run_guarded_operation(
         target_chat_id,
         source_chat_id,
         "Forward",
-        lambda: client.forward_messages(target_chat_id, messages, from_peer=source_chat_id, **kwargs),
+        lambda: client.forward_messages(target_chat_id, messages, from_peer=source_chat_id, **single_kwargs),
         handle_flood_wait_sleep=handle_flood_wait_sleep,
     )
+    if return_details:
+        return {"sent_ids": list(ids), "failed_ids": {}, "results": res}
+    return res
 
 async def get_messages_queued(client, chat_id, ids=None, **kwargs):
     """
