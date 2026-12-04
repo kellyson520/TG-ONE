@@ -190,19 +190,23 @@ class Bootstrap:
         在拉 dialogs 前失败、之后成功）。
         """
         limit = int(getattr(settings, "ENTITY_CACHE_WARM_LIMIT", 0) or 0)
+        # 启动早期的 logger 还没提到 INFO（实测这段 INFO 会被丢掉），所以同时 print 到控制台
         if limit <= 0:
+            print("[ENTITY] 实体缓存预热已关闭 (ENTITY_CACHE_WARM_LIMIT=0)", flush=True)
             logger.info("实体缓存预热已关闭 (ENTITY_CACHE_WARM_LIMIT=0)")
             return
         try:
-            started = asyncio.get_event_loop().time()
+            started = asyncio.get_running_loop().time()
             count = 0
             async for _ in self.user_client.iter_dialogs(limit=limit):
                 count += 1
-            logger.info(
-                "实体缓存预热完成: %d 个会话，耗时 %.1fs", count, asyncio.get_event_loop().time() - started
-            )
+            elapsed = asyncio.get_running_loop().time() - started
+            msg = "实体缓存预热完成: %d 个会话，耗时 %.1fs" % (count, elapsed)
+            print("[ENTITY] " + msg, flush=True)
+            logger.info(msg)
         except Exception as e:
             # 预热失败不能阻断启动：运行时还有 queue_service 的按需补偿
+            print("[ENTITY] 实体缓存预热失败（不影响启动）: %s: %s" % (type(e).__name__, e), flush=True)
             logger.warning("实体缓存预热失败（不影响启动）: %s: %s", type(e).__name__, e)
 
     async def _init_optimizations(self) -> None:
