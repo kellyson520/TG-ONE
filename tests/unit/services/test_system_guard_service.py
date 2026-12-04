@@ -23,19 +23,23 @@ def _patch_guard_settings(monkeypatch, **overrides):
     return fake_settings
 
 
-def test_guard_memory_thresholds_scale_down_on_small_vps(monkeypatch):
+def test_guard_memory_thresholds_come_from_resolver(monkeypatch):
+    """只钉 GuardService 与阈值解析器的接线（算法由 test_memory_policy.py 覆盖）。
+
+    原用例断言 `_memory_warning_mb < 512`（配置 512 / 总量 1GB），但解析器规则是
+    「配置值落在总量 50%~95% 才采信」，512 正好等于 1GB 的 50% 被原样采信 ——
+    CI 上必然 `assert 512 < 512`，与业务无关。
+    """
     _patch_guard_settings(monkeypatch)
     monkeypatch.setattr(
-        psutil,
-        "virtual_memory",
-        lambda: SimpleNamespace(total=1024 * 1024 * 1024),
+        system_module,
+        "resolve_process_memory_thresholds",
+        lambda warn, crit: (333, 666),
     )
 
     guard = GuardService()
 
-    assert guard._memory_warning_mb < 512
-    assert guard._memory_limit_mb < 1024
-    assert guard._memory_limit_mb > guard._memory_warning_mb
+    assert (guard._memory_warning_mb, guard._memory_limit_mb) == (333, 666)
 
 
 def test_guard_memory_pressure_release_has_cooldown(monkeypatch):
