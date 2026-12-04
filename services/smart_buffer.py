@@ -51,8 +51,8 @@ class SmartBufferService:
                 or getattr(settings, 'SMART_BUFFER_MAX_WAIT', 8.0)
             ),
             "max_batch": (
-                kwargs.get('max_batch_size')
-                or getattr(settings, 'SMART_BUFFER_MAX_BATCH', 10)
+                max(1, min(int(kwargs.get('max_batch_size')
+                            or getattr(settings, 'SMART_BUFFER_MAX_BATCH', 10)), 100))
             ),
         }
 
@@ -210,6 +210,11 @@ class SmartBufferService:
         async with self._lock:
             buffer = self._buffers.pop(key, None)
             if not buffer or not buffer["contexts"]:
+                # 早退也必须结算 future：否则所有在 push() 里 await 这个 future 的任务
+                # 会永久挂起，worker 槽位和去重锁一起泄漏（表现为任务永不结束、pending 只涨不落）
+                stuck = (buffer or {}).get("future")
+                if stuck is not None and not stuck.done():
+                    stuck.set_result(None)
                 return
 
             contexts = buffer["contexts"]
