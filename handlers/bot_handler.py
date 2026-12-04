@@ -119,8 +119,13 @@ async def _handle_non_command_input(event, client, user_id, chat_id, trace_id):
     return False
 
 
-def _build_command_handlers(event, client, parts, command):
-    """构建命令分发表"""
+def _build_command_handlers(event, client, parts, command, text=""):
+    """构建命令分发表
+
+    text 是触发本次命令的原始消息文本。必须显式传入 —— 之前 /hot、/hotword、/hw
+    三个别名直接闭包引用 `message.text`，而本函数的局部作用域里根本没有 message，
+    线上触发即 NameError（handle_hotword_command 需要原始文本自己剥 "/hot xxx" 的参数）。
+    """
     return {
         "bind": lambda: handle_bind_command(event, client, parts),
         "b": lambda: handle_bind_command(event, client, parts),
@@ -150,10 +155,10 @@ def _build_command_handlers(event, client, parts, command):
         "ca": lambda: handle_clear_all_command(event),
         "start": lambda: handle_start_command(event),
         "help": lambda: handle_help_command(event, "help"),
-        "hot": lambda: handle_hotword_command(event, message.text),
+        "hot": lambda: handle_hotword_command(event, text),
         "h": lambda: handle_help_command(event, "help"),
-        "hotword": lambda: handle_hotword_command(event, message.text),
-        "hw": lambda: handle_hotword_command(event, message.text),
+        "hotword": lambda: handle_hotword_command(event, text),
+        "hw": lambda: handle_hotword_command(event, text),
         "export_keyword": lambda: handle_export_keyword_command(event, command),
         "ek": lambda: handle_export_keyword_command(event, command),
         "export_replace": lambda: handle_export_replace_command(event, client),
@@ -271,6 +276,7 @@ async def handle_command(client, event):
 
     trace_id = str(uuid.uuid4())
     token = trace_id_var.set(trace_id)
+    message = None  # except 分支要把 message.text 写进日志，异常早于赋值时不能炸第二次
 
     try:
         ctx = await _resolve_command_context(event, trace_id)
@@ -288,7 +294,7 @@ async def handle_command(client, event):
         command = parts[0].split("@")[0][1:]
         logger.debug(f"🔍 [Bot命令] 解析命令: TraceID={trace_id}, 原始命令={raw_command}, 解析后={command}, 参数={parts[1:]}")
 
-        command_handlers = _build_command_handlers(event, client, parts, command)
+        command_handlers = _build_command_handlers(event, client, parts, command, message.text or "")
 
         handler = command_handlers.get(command)
         if handler:
