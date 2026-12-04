@@ -655,6 +655,10 @@ async def _warm_entities_once(client) -> bool:
                 served += 1
             logger.info("实体缓存补偿完成: %d 个会话", served)
             return True
+        except (FloodWaitException, TransientError):
+            # 拉 dialogs 本身被限流/抖动：必须上抛让队列退避，不能吞成"复缓存失败"
+            _ENTITY_WARM_LAST_TS = 0.0   # 让下一次还能立刻重试
+            raise
         except Exception as e:
             logger.warning("实体缓存补偿失败: %s: %s", type(e).__name__, e)
             return False
