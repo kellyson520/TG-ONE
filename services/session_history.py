@@ -10,6 +10,46 @@ from services.forward_settings_service import forward_settings_service
 logger = logging.getLogger(__name__)
 
 
+def build_history_backpressure():
+    """按配置构造历史任务的背压控制器（四个阈值原先硬编码在 _run_history_task 里）。
+
+    收敛规则：
+      - max_pending / check_interval 有地板 1（check_interval=0 会让 `% 0` 直接 ZeroDivision）；
+      - resume_threshold 必须严格小于 pause_threshold，否则控制器会算出负的等待时间。
+
+    Returns:
+        BackpressureController 实例
+    """
+    from core.config import settings
+    from core.helpers.history import BackpressureController
+
+    def _int(name: str, default: int) -> int:
+        try:
+            return max(1, int(getattr(settings, name, default)))
+        except (TypeError, ValueError):
+            return default
+
+    def _float(name: str, default: float) -> float:
+        try:
+            return float(getattr(settings, name, default))
+        except (TypeError, ValueError):
+            return default
+
+    max_pending = _int("HISTORY_BACKPRESSURE_MAX_PENDING", 1000)
+    check_interval = _int("HISTORY_BACKPRESSURE_CHECK_INTERVAL", 100)
+    pause_threshold = min(max(_float("HISTORY_BACKPRESSURE_PAUSE_THRESHOLD", 0.8), 0.05), 1.0)
+    resume_threshold = min(max(_float("HISTORY_BACKPRESSURE_RESUME_THRESHOLD", 0.5), 0.0), pause_threshold)
+    if resume_threshold >= pause_threshold:
+        resume_threshold = pause_threshold * 0.5
+
+    return BackpressureController(
+        max_pending=max_pending,
+        check_interval=check_interval,
+        pause_threshold=pause_threshold,
+        resume_threshold=resume_threshold,
+    )
+
+
 class SessionHistoryMixin:
     """历史任务管理相关方法"""
 
@@ -90,7 +130,7 @@ class SessionHistoryMixin:
         session = self._get_user_session(user_id)
         task_info = session.get('history_task')
         progress = HistoryTaskProgress()
-        backpressure = BackpressureController(max_pending=1000, check_interval=100, pause_threshold=0.8, resume_threshold=0.5)
+        backpressure = build_history_backpressure()
         error_handler = ErrorHandler(max_retries=3, base_delay=1.0)
         try:
             media_settings = await forward_settings_service.get_global_media_settings()
