@@ -146,7 +146,8 @@ jobs:
             -m "not stress and not slow" \
             --strict-markers \
             --maxfail=1 \
-            --tb=short --durations=20
+            --tb=short --durations=20 \
+            --timeout=180 --timeout-method=thread
       - name: Run regression smoke tests
         run: |
           python -m pytest \
