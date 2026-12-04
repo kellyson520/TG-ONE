@@ -1,5 +1,5 @@
 from core.pipeline import Middleware
-from core.exceptions import TransientError
+from core.exceptions import PermanentError, TransientError
 from services.queue_service import FloodWaitException, forward_messages_queued
 from services.smart_buffer import smart_buffer
 import logging
