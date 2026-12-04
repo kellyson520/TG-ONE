@@ -125,6 +125,7 @@ jobs:
             tests/unit/services/test_system_guard_service.py \
             tests/unit/core/helpers/test_resource_gate.py \
             tests/unit/handlers/commands/test_hotword_commands.py \
+            tests/unit/handlers/test_bot_handler_dispatch.py \
             tests/unit/handlers/button/strategies/test_hotword_strategy.py \
             tests/unit/middlewares/test_sender.py \
             tests/unit/middlewares/test_sender_batch.py \
