@@ -270,8 +270,8 @@ async def healthz():
 
     # SQLite 实际生效的档位（证明 .env 的 SQLITE_* 真的生效，而不是「部署了没生效」）
     try:
-        from core.helpers.memory_info import read_sqlite_pragmas
-        sqlite_pragmas = read_sqlite_pragmas()
+        from core.helpers.memory_info import read_sqlite_pragmas_async
+        sqlite_pragmas = await read_sqlite_pragmas_async()
     except Exception as exc:
         logger.warning("读取 SQLite 档位失败: %s", exc)
         sqlite_pragmas = {"error": str(exc)}
