@@ -5,7 +5,7 @@ Web 模块单元测试 - System Router
 """
 
 import pytest
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import AsyncMock, MagicMock, patch
 
 
 class TestSystemRouterStats:
@@ -243,3 +243,57 @@ class TestBootGuard:
         spa_router, _ = dist
         resp = await spa_router.serve_spa(MagicMock(), "assets/index-abc123.js")
         assert resp.headers["cache-control"].endswith("immutable")
+
+
+class TestUnknownSpaPath:
+    """前端没有兜底路由 —— 未知路径会渲染成空白页。
+
+    实测 http://.../monitor：#root.childElementCount=0、只有一条 /api/auth/me、
+    没有任何 JS 报错，用户看到的就是纯白。服务端必须把它送回首页。
+    """
+
+    @pytest.fixture
+    def dist(self, tmp_path, monkeypatch):
+        from web_admin.routers import spa_router
+        dist_dir = tmp_path / "dist"
+        (dist_dir / "assets").mkdir(parents=True)
+        (dist_dir / "index.html").write_text(
+            "<!doctype html><html><body><div id=\"root\"></div></body></html>", encoding="utf-8")
+        monkeypatch.setattr(spa_router, "FRONTEND_DIST", str(dist_dir))
+        monkeypatch.setattr(spa_router, "INDEX_HTML", str(dist_dir / "index.html"))
+        spa_router._index_cache.update({"signature": None, "html": None})
+        spa_router._unknown_path_warned.clear()
+        return spa_router
+
+    @pytest.mark.asyncio
+    async def test_unknown_path_redirects_home(self, dist):
+        resp = await dist.serve_spa(MagicMock(), "monitor")
+        assert resp.status_code == 307
+        assert resp.headers["location"] == "/"
+
+    @pytest.mark.asyncio
+    async def test_known_routes_still_serve_the_app(self, dist):
+        for path in ("logs", "history", "rules", "audit-logs", "settings"):
+            resp = await dist.serve_spa(MagicMock(), path)
+            assert resp.status_code == 200, path
+            assert "boot-fallback" in resp.body.decode("utf-8"), path
+
+    @pytest.mark.asyncio
+    async def test_sub_paths_are_left_to_the_frontend(self, dist):
+        """详情页（/rules/42）不能被打回首页"""
+        resp = await dist.serve_spa(MagicMock(), "rules/42")
+        assert resp.status_code == 200
+
+    @pytest.mark.asyncio
+    async def test_unknown_path_warns_only_once(self, dist):
+        with patch("web_admin.routers.spa_router.logger") as log:
+            await dist.serve_spa(MagicMock(), "monitor")
+            await dist.serve_spa(MagicMock(), "monitor")
+        assert log.warning.call_count == 1, "同一路径只该告警一次，别被扫描器刷满"
+
+    def test_route_table_covers_real_bundle_routes(self, dist):
+        """这张表是从 dist bundle 里抄出来的，别漏掉已有页面"""
+        for path in ("/", "/login", "/history", "/tasks", "/downloads", "/visualization",
+                     "/rules", "/users", "/security", "/settings", "/logs", "/archive",
+                     "/audit-logs"):
+            assert dist.is_known_spa_path(path.lstrip("/")), path

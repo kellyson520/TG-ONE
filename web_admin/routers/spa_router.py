@@ -1,7 +1,7 @@
 import os
 import logging
 from fastapi import APIRouter, Request
-from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse
 from web_admin.core.templates import BASE_DIR
 
 logger = logging.getLogger(__name__)
@@ -83,6 +83,41 @@ BOOT_GUARD = """
 </script>
 """
 
+# 前端 bundle 里真实存在的路由（web_admin/frontend/dist 是构建产物，没有源码可改）。
+# 为什么需要这张表：客户端 <Routes> 没有兜底路由，**未知路径会渲染成空白页**
+# —— 实测 /monitor（主人以为「监控」是这个地址）进去 #root 为空、无请求、无报错，
+# 就是一片白。服务端把未知路径 307 回首页，比让用户对着白屏强。
+# 前端新增路由时记得同步这里，否则会被重定向（会打 WARNING 日志，便于发现）。
+KNOWN_SPA_ROUTES = frozenset({
+    "/", "/login", "/history", "/tasks", "/downloads", "/visualization",
+    "/rules", "/users", "/security", "/settings", "/logs", "/archive",
+    "/audit-logs",
+})
+
+_unknown_path_warned: dict = {}
+
+
+def is_known_spa_path(path: str) -> bool:
+    """已知路由本身、或其子路径（/rules/42 这类详情页交给前端）都算已知"""
+    candidate = "/" + path.strip("/")
+    if candidate == "/":
+        return True
+    for route in KNOWN_SPA_ROUTES:
+        if route == "/":
+            continue
+        if candidate == route or candidate.startswith(route + "/"):
+            return True
+    return False
+
+
+def _warn_unknown_path_once(path: str) -> None:
+    """同一路径只告警一次，避免扫描器把日志刷满"""
+    if path in _unknown_path_warned:
+        return
+    _unknown_path_warned[path] = True
+    logger.warning("SPA 未知路径，已重定向到首页（前端无该路由，会白屏）: /%s", path)
+
+
 _index_cache: dict = {"signature": None, "html": None}
 
 
@@ -138,6 +173,12 @@ async def serve_spa(request: Request, path: str):
     if os.path.isfile(file_path):
         headers = ASSET_HEADERS if path.startswith("assets/") else {}
         return FileResponse(file_path, headers=headers)
+
+    # 前端没有兜底路由：未知路径会渲染成空白页（实测 /monitor → #root 空、无请求、
+    # 无报错）。这里把未知路径送回首页，用户至少能看到一个能用的页面。
+    if not is_known_spa_path(path):
+        _warn_unknown_path_once(path)
+        return RedirectResponse(url="/", status_code=307)
 
     if os.path.isfile(INDEX_HTML):
         return _index_response()
