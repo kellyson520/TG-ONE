@@ -260,6 +260,22 @@ async def healthz():
     except Exception as e:
         temp_storage = {"error": str(e)}
 
+    # 容器真实内存上限 + 建议缓存预算（面板 limits 只是申请值，cgroup 才是真上限）
+    try:
+        from core.helpers.memory_info import read_memory_info
+        memory_info = read_memory_info()
+    except Exception as exc:
+        logger.warning("读取内存上限失败: %s", exc)
+        memory_info = {"error": str(exc)}
+
+    # SQLite 实际生效的档位（证明 .env 的 SQLITE_* 真的生效，而不是「部署了没生效」）
+    try:
+        from core.helpers.memory_info import read_sqlite_pragmas
+        sqlite_pragmas = read_sqlite_pragmas()
+    except Exception as exc:
+        logger.warning("读取 SQLite 档位失败: %s", exc)
+        sqlite_pragmas = {"error": str(exc)}
+
     # Check Telegram Client
     telegram_status = "unknown"
     try:
@@ -279,6 +295,8 @@ async def healthz():
         'db_connected': bool((db or {}).get('connected')), 
         'telegram_status': telegram_status,
         'temp_storage': temp_storage,
+        'memory': memory_info,
+        'sqlite': sqlite_pragmas,
         'system': sys_stats
     })
 
