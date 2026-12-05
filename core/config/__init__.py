@@ -220,6 +220,37 @@ class Settings(BaseSettings):
             "重启后缓存为空时，源自 bot/用户私聊的任务会撞 ValueError: Could not find the input entity"
         ),
     )
+    SEND_CHANNEL_MODE: str = Field(
+        default="user_only",
+        validation_alias=AliasChoices("SEND_CHANNEL_MODE", "FORWARD_CHANNEL_MODE"),
+        description=(
+            "发送通道模式：user_only（默认，单通道，与历史行为一致）| split（多通道按权重分流）"
+            "| bot_only（只用 bot 发，排障用）。多通道只影响「用哪个客户端发」，不改去重/记账语义"
+        ),
+    )
+    SEND_CHANNEL_SPLIT_WEIGHTS: str = Field(
+        default="2:3",
+        description="split 模式下 user:bot 的权重（如 '2:3'）。bot=0 等价于 user_only",
+    )
+    SEND_CHANNEL_BOT_SOURCES: str = Field(
+        default="",
+        description=(
+            "允许 bot 通道负责的源 chat_id 逗号白名单；空 = bot 一条也不发。"
+            "bot 只能转发它看得见的源（频道需管理员、群需成员），这是首放量的安全闸"
+        ),
+    )
+    SEND_CHANNEL_FAILOVER: bool = Field(
+        default=False,
+        description=(
+            "通道主备切换：仅在「请求未发出」的 FloodWait/403 上切一次（切前先落 send_channel），"
+            "超时/瞬态错误不切 —— 否则就是重复消息工厂"
+        ),
+    )
+    SEND_CHANNEL_BOT_DISABLE_ON_ERROR: bool = Field(
+        default=True,
+        description="bot 通道 preflight（能读源、能写目标）失败时不注册该通道，避免 100% 失败",
+    )
+
     ENTITY_RECOVERY_COOLDOWN_S: int = Field(
         default=60,
         description="运行期实体缺失时，两次「拉 dialogs 补缓存」之间的最小间隔秒数（防抖，避免被坏 chat_id 拖死）",

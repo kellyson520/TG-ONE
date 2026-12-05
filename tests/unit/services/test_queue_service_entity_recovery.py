@@ -53,11 +53,12 @@ def _client_that_misses_then_works(peer_id=8836336107):
 
 @pytest.fixture(autouse=True)
 def _reset_cooldown():
-    qs._ENTITY_WARM_LAST_TS = 0.0
-    qs._ENTITY_WARM_LOCK = None
+    # 冷却按 client 分桶（dict），bot 通道的预热不能吃掉 user 通道的冷却
+    qs._ENTITY_WARM_LAST_TS.clear()
+    qs._ENTITY_WARM_LOCKS.clear()
     yield
-    qs._ENTITY_WARM_LAST_TS = 0.0
-    qs._ENTITY_WARM_LOCK = None
+    qs._ENTITY_WARM_LAST_TS.clear()
+    qs._ENTITY_WARM_LOCKS.clear()
 
 
 @pytest.mark.asyncio

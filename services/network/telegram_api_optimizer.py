@@ -264,7 +264,7 @@ class TelegramAPIOptimizer:
             return {}
 
     @staticmethod
-    def _deterministic_random_id(to_peer: Union[int, str], message_id: int) -> int:
+    def _deterministic_random_id(to_peer: Union[int, str], message_id: int, channel: str = "") -> int:
         """按 (目标, 消息ID) 确定性派生 random_id，取值落在有符号 int64 的 [0, 2^63-1]。
 
         为什么不用 secrets.randbits：重试（smart_retry 3 次 + worker 重排队）会重新生成
@@ -272,7 +272,11 @@ class TelegramAPIOptimizer:
         确定性派生让「同一 (目标, 消息) 的重发」天然幂等，同时还能拿它去回包
         UpdateMessageID.random_id 里做对账（哪些 id 真的落了）。
         """
-        payload = f"{to_peer}:{message_id}".encode()
+        # 通道标签：user 通道传空串，保持与历史 random_id 逐字一致（老消息回包对账不乱）；
+        # 其它通道加前缀隔离 —— random_id 的去重是**按账号**生效的，两个通道用同一个
+        # random_id 并不会互相拦住，反而会让回包对账张冠李戴。
+        prefix = f"{channel}:" if channel else ""
+        payload = f"{prefix}{to_peer}:{message_id}".encode()
         return int.from_bytes(hashlib.blake2b(payload, digest_size=8).digest(), "big") & 0x7FFF_FFFF_FFFF_FFFF
 
     async def forward_messages_batch(
@@ -281,6 +285,7 @@ class TelegramAPIOptimizer:
         from_peer: Union[int, str],
         to_peer: Union[int, str],
         message_ids: List[int],
+        channel: str = "",
         silent: bool = False,
         background: bool = False,
         with_my_score: bool = True,
@@ -328,7 +333,7 @@ class TelegramAPIOptimizer:
             results = []
             for idx, chunk in enumerate(chunks, 1):
                 # Telegram 要求 random_id 与 id 等长且一一对应；确定性派生保证重试幂等
-                random_ids = [self._deterministic_random_id(to_peer, mid) for mid in chunk]
+                random_ids = [self._deterministic_random_id(to_peer, mid, channel) for mid in chunk]
                 result = await client(
                     ForwardMessagesRequest(
                         from_peer=from_peer,
