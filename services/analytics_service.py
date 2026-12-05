@@ -8,8 +8,27 @@ from typing import Dict, Any, List, Optional, Union
 from services.network.bot_heartbeat import get_heartbeat
 from services.dedup.engine import smart_deduplicator
 from core.helpers.realtime_stats import realtime_stats_cache
+from core.cache.ttl_memo import memoized
 
 logger = logging.getLogger(__name__)
+
+
+def _stats_ttl() -> float:
+    """面板聚合结果的缓存秒数（.env 的 PANEL_STATS_CACHE_TTL，默认 5 秒）。
+
+    面板每 3-5 秒轮询一次 /api/system/stats 等接口。原来每次都重新算一遍
+    （线上实测 1.55s/次，其中 ~1.37s 是服务端），其中 get_performance_metrics
+    甚至传 force_refresh=True 绕过了 120 秒缓存。5 秒 TTL 让「每次刷新都重算」
+    变成「每 5 秒算一次」，代价是 CPU/内存数字最多滞后 5 秒。
+    """
+    try:
+        from core.config import settings as _settings
+        return float(getattr(_settings, "PANEL_STATS_CACHE_TTL", 5) or 5)
+    except Exception:
+        return 5.0
+
+
+STATS_TTL_SECONDS = _stats_ttl()
 
 
 def _as_number(value, default: float = 0.0) -> float:
@@ -83,8 +102,9 @@ class AnalyticsService:
             logger.error(f"获取数据目录大小失败: {e}")
             return 0.0
 
+    @memoized(ttl=STATS_TTL_SECONDS)
     async def get_analytics_overview(self) -> Dict[str, Any]:
-        """获取系统统计总览"""
+        """获取系统统计总览（带 TTL 记忆：面板每次刷新都要它，重算是纯浪费）"""
         try:
             # 1. 获取规则统计
             rule_stats = await self.container.task_repo.get_rule_stats()
@@ -274,6 +294,7 @@ class AnalyticsService:
                 "overall_status": "unknown"
             }
 
+    @memoized(ttl=STATS_TTL_SECONDS)
     async def get_performance_metrics(self) -> Dict[str, Any]:
         """获取性能指标和资源占用 (真实数据库统计)"""
         try:
@@ -403,6 +424,7 @@ class AnalyticsService:
             logger.error(f"get_daily_summary 失败 for {date_str}: {e}")
             return {'total_forwards': 0, 'error_count': 0, 'chats': {}, 'active_chats': 0, 'date': date_str}
 
+    @memoized(ttl=STATS_TTL_SECONDS)
     async def get_detailed_stats(self, days: int = 1) -> Dict[str, Any]:
         """获取详细的分时段/分频道统计 (跨热冷查询)"""
         try:
@@ -714,6 +736,7 @@ class AnalyticsService:
                 'summary': {'total_forwards': 0, 'total_errors': 0}
             }
 
+    @memoized(ttl=STATS_TTL_SECONDS)
     async def search_records(self, query: str, limit: int = 50) -> Dict[str, Any]:
         """搜索转发记录 (支持跨热冷查询)"""
         try:
