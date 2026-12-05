@@ -17,12 +17,16 @@ from concurrent.futures import ThreadPoolExecutor
 
 import pytest
 
-from core.helpers.forward_recorder import (
-    _apply_forward_to_stats,
-    _atomic_write_json,
-    _new_day_stats,
-    _update_stats_file,
-)
+from tests._real_modules import ensure_real
+
+# 必须先取回真实模块：同进程里 handlers/conftest.py 会把 core.helpers.forward_recorder
+# 换成 MagicMock 且不恢复，那样下面的函数全是 no-op（调用不报错、什么都不做），
+# 表现为「单跑全绿、和 handlers 同 worker 跑全红」。
+_fr = ensure_real("core.helpers.forward_recorder")
+_apply_forward_to_stats = _fr._apply_forward_to_stats
+_atomic_write_json = _fr._atomic_write_json
+_new_day_stats = _fr._new_day_stats
+_update_stats_file = _fr._update_stats_file
 
 
 def _record(msg_type="text", rule_id=6, user_id=42, size=10, duration=1.5, target=-1001234):
