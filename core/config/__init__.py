@@ -150,6 +150,31 @@ class Settings(BaseSettings):
         default_factory=lambda: f"sqlite+aiosqlite:///{(Path(__file__).resolve().parent.parent.parent / 'data' / 'db' / 'hotwords.db').as_posix()}",
         description="热词数据库连接URL"
     )
+    # === SQLite 内存档位（按库文件大小自动规划，见 core/helpers/sqlite_plan.py）===
+    SQLITE_CACHE_FRACTION: float = Field(
+        default=0.25,
+        description="SQLite 页缓存占库文件大小的比例（夹在 8MB~CACHE_MAX 之间）"
+    )
+    SQLITE_CACHE_MAX_MB: int = Field(
+        default=64,
+        description="单个连接页缓存上限（MB）"
+    )
+    SQLITE_MMAP_MAX_MB: int = Field(
+        default=256,
+        description="单个连接 mmap 上限（MB），mmap 页在进程内共享，成本低于同尺寸页缓存"
+    )
+    SQLITE_TEMP_STORE: str = Field(
+        default="MEMORY",
+        description="临时表落点：MEMORY / FILE"
+    )
+    PANEL_STATS_CACHE_TTL: float = Field(
+        default=5.0,
+        description="面板聚合接口（/api/system/stats 等）结果的缓存秒数，用内存换 CPU"
+    )
+    SQLITE_RAM_BUDGET_MB: int = Field(
+        default=0,
+        description="SQLite 总内存预算（MB，0 = 不按预算回压）；设了之后按 池大小 均分页缓存"
+    )
 
     # === Web Admin Defaults ===
     WEB_ADMIN_USERNAME: Optional[str] = Field(default=None)
