@@ -194,3 +194,52 @@ class TestSpaCacheHeaders:
         headers = spa_router.ASSET_HEADERS
         assert "immutable" in headers["Cache-Control"]
         assert "max-age=31536000" in headers["Cache-Control"]
+
+
+class TestBootGuard:
+    """白屏兜底：前端挂了要在页面上说清楚，而不是给用户一片白。
+
+    #root 必须保持原样（React 自己管），守卫脚本挂在 body 里，渲染成功就移除。
+    """
+
+    @pytest.fixture
+    def dist(self, tmp_path, monkeypatch):
+        from web_admin.routers import spa_router
+        dist_dir = tmp_path / "dist"
+        dist_dir.mkdir()
+        (dist_dir / "index.html").write_text(
+            "<!doctype html><html><head><title>t</title></head>"
+            "<body><div id=\"root\"></div></body></html>",
+            encoding="utf-8",
+        )
+        (dist_dir / "assets").mkdir()
+        (dist_dir / "assets" / "index-abc123.js").write_text("// app", encoding="utf-8")
+        monkeypatch.setattr(spa_router, "FRONTEND_DIST", str(dist_dir))
+        monkeypatch.setattr(spa_router, "INDEX_HTML", str(dist_dir / "index.html"))
+        spa_router._index_cache.update({"signature": None, "html": None})
+        return spa_router, dist_dir
+
+    @pytest.mark.asyncio
+    async def test_guard_is_injected_without_touching_root(self, dist):
+        spa_router, _ = dist
+        resp = await spa_router.serve_spa(MagicMock(), "logs")
+
+        html = resp.body.decode("utf-8")
+        assert "boot-fallback" in html, "守卫脚本没注入"
+        assert '<div id="root"></div>' in html, "#root 不允许被改动"
+        assert html.count("boot-fallback") == 1
+        assert resp.headers["cache-control"].startswith("no-store")
+
+    @pytest.mark.asyncio
+    async def test_guard_is_not_duplicated_on_cached_read(self, dist):
+        spa_router, _ = dist
+        first = (await spa_router.serve_spa(MagicMock(), "logs")).body.decode("utf-8")
+        second = (await spa_router.serve_spa(MagicMock(), "history")).body.decode("utf-8")
+        assert first == second
+        assert second.count("window.addEventListener('error'") == 1
+
+    @pytest.mark.asyncio
+    async def test_assets_are_served_with_immutable_cache(self, dist):
+        spa_router, _ = dist
+        resp = await spa_router.serve_spa(MagicMock(), "assets/index-abc123.js")
+        assert resp.headers["cache-control"].endswith("immutable")

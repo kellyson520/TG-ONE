@@ -163,8 +163,8 @@ async def list_logs(user = Depends(admin_required)):
 @router.get("/logs/view", response_model=ResponseSchema)
 async def view_log(
     filename: str = Query(...),
-    lines: int = Query(2000, ge=1, le=20000),
-    max_kb: int = Query(256, ge=16, le=1024),
+    lines: int = Query(500, ge=1, le=20000),
+    max_kb: int = Query(64, ge=16, le=1024),
     user = Depends(admin_required),
     config_service = Depends(deps.get_config_service)
 ):
