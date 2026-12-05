@@ -5,7 +5,7 @@ Web 模块单元测试 - System Router
 """
 
 import pytest
-from unittest.mock import MagicMock
+from unittest.mock import AsyncMock, MagicMock
 
 
 class TestSystemRouterStats:
@@ -97,3 +97,149 @@ class TestSystemRouterRouter:
         """测试路由注册"""
         from web_admin.routers.system.stats_router import router as stats_router
         assert len(stats_router.routes) > 0
+
+
+class TestLogViewTail:
+    """在线看日志：必须是「尾部 + 双重封顶」，不能把 1MB 丢给前端。
+
+    线上事故：app.log 1.8MB 时接口回 1MB，前端塞进 <pre> 变成 92 万字符的 DOM，
+    「系统日志」页在弱机/手机上直接卡死 —— 表现为面板打不开。
+    """
+
+    @pytest.fixture
+    def log_env(self, tmp_path, monkeypatch):
+        from web_admin.routers.system import log_router
+        monkeypatch.setattr(log_router.settings, "LOG_DIR", str(tmp_path), raising=False)
+        monkeypatch.delattr(log_router.settings, "LOG_VIEW_MAX_BYTES", raising=False)
+        return log_router, tmp_path
+
+    @pytest.fixture
+    def config_service(self):
+        svc = MagicMock()
+        svc.get = AsyncMock(return_value=None)   # 没有额外配置 → 用请求参数
+        return svc
+
+    @pytest.mark.asyncio
+    async def test_small_file_returns_everything(self, log_env, config_service):
+        log_router, tmp = log_env
+        (tmp / "app.log").write_text("\n".join("line %d" % i for i in range(10)), encoding="utf-8")
+
+        res = await log_router.view_log(filename="app.log", lines=2000, max_kb=256,
+                                        user=MagicMock(), config_service=config_service)
+
+        assert res.success is True
+        assert res.data["truncated"] is False
+        assert res.data["total_lines"] == 10
+        assert res.data["returned_lines"] == 10
+        assert res.data["content"].startswith("line 0")
+
+    @pytest.mark.asyncio
+    async def test_line_cap_keeps_the_tail(self, log_env, config_service):
+        log_router, tmp = log_env
+        (tmp / "app.log").write_text("\n".join("line %d" % i for i in range(500)), encoding="utf-8")
+
+        res = await log_router.view_log(filename="app.log", lines=50, max_kb=1024,
+                                        user=MagicMock(), config_service=config_service)
+
+        assert res.data["returned_lines"] == 50
+        assert res.data["truncated"] is True
+        assert res.data["content"].rstrip().endswith("line 499"), "必须是最新的那一端"
+        assert "line 0\n" not in res.data["content"]
+
+    @pytest.mark.asyncio
+    async def test_byte_cap_still_yields_whole_lines(self, log_env, config_service):
+        log_router, tmp = log_env
+        # 每行 ~100 字节，5000 行 ≈ 500KB；max_kb=16 只能读末尾一小截
+        (tmp / "app.log").write_text("\n".join("x" * 96 + "%04d" % i for i in range(5000)),
+                                    encoding="utf-8")
+
+        res = await log_router.view_log(filename="app.log", lines=20000, max_kb=16,
+                                        user=MagicMock(), config_service=config_service)
+
+        assert res.data["truncated"] is True
+        assert res.data["max_kb"] == 16
+        assert res.data["returned_lines"] > 0
+        assert res.data["content"].rstrip().endswith("%04d" % 4999)
+        # 首行不能是被截断的半行
+        first = res.data["content"].splitlines()[0]
+        assert first.startswith("x" * 96), "首行是从文件中间切下来的半行"
+
+    @pytest.mark.asyncio
+    async def test_rejects_path_traversal(self, log_env, config_service):
+        log_router, _ = log_env
+        for bad in ("../etc/passwd", "sub/app.log", ".env"):
+            res = await log_router.view_log(filename=bad, lines=100, max_kb=64,
+                                            user=MagicMock(), config_service=config_service)
+            assert res.success is False, bad
+
+    @pytest.mark.asyncio
+    async def test_missing_file_reports_error(self, log_env, config_service):
+        log_router, _ = log_env
+        res = await log_router.view_log(filename="nope.log", lines=100, max_kb=64,
+                                        user=MagicMock(), config_service=config_service)
+        assert res.success is False
+        assert "不存在" in (res.error or "")
+
+
+class TestSpaCacheHeaders:
+    """重建前端后不能因为浏览器缓存旧 index.html 而白屏。"""
+
+    def test_index_is_not_cacheable(self):
+        from web_admin.routers import spa_router
+        headers = spa_router.INDEX_HEADERS
+        assert "no-store" in headers["Cache-Control"]
+
+    def test_hashed_assets_are_immutable(self):
+        from web_admin.routers import spa_router
+        headers = spa_router.ASSET_HEADERS
+        assert "immutable" in headers["Cache-Control"]
+        assert "max-age=31536000" in headers["Cache-Control"]
+
+
+class TestBootGuard:
+    """白屏兜底：前端挂了要在页面上说清楚，而不是给用户一片白。
+
+    #root 必须保持原样（React 自己管），守卫脚本挂在 body 里，渲染成功就移除。
+    """
+
+    @pytest.fixture
+    def dist(self, tmp_path, monkeypatch):
+        from web_admin.routers import spa_router
+        dist_dir = tmp_path / "dist"
+        dist_dir.mkdir()
+        (dist_dir / "index.html").write_text(
+            "<!doctype html><html><head><title>t</title></head>"
+            "<body><div id=\"root\"></div></body></html>",
+            encoding="utf-8",
+        )
+        (dist_dir / "assets").mkdir()
+        (dist_dir / "assets" / "index-abc123.js").write_text("// app", encoding="utf-8")
+        monkeypatch.setattr(spa_router, "FRONTEND_DIST", str(dist_dir))
+        monkeypatch.setattr(spa_router, "INDEX_HTML", str(dist_dir / "index.html"))
+        spa_router._index_cache.update({"signature": None, "html": None})
+        return spa_router, dist_dir
+
+    @pytest.mark.asyncio
+    async def test_guard_is_injected_without_touching_root(self, dist):
+        spa_router, _ = dist
+        resp = await spa_router.serve_spa(MagicMock(), "logs")
+
+        html = resp.body.decode("utf-8")
+        assert "boot-fallback" in html, "守卫脚本没注入"
+        assert '<div id="root"></div>' in html, "#root 不允许被改动"
+        assert html.count("boot-fallback") == 1
+        assert resp.headers["cache-control"].startswith("no-store")
+
+    @pytest.mark.asyncio
+    async def test_guard_is_not_duplicated_on_cached_read(self, dist):
+        spa_router, _ = dist
+        first = (await spa_router.serve_spa(MagicMock(), "logs")).body.decode("utf-8")
+        second = (await spa_router.serve_spa(MagicMock(), "history")).body.decode("utf-8")
+        assert first == second
+        assert second.count("window.addEventListener('error'") == 1
+
+    @pytest.mark.asyncio
+    async def test_assets_are_served_with_immutable_cache(self, dist):
+        spa_router, _ = dist
+        resp = await spa_router.serve_spa(MagicMock(), "assets/index-abc123.js")
+        assert resp.headers["cache-control"].endswith("immutable")

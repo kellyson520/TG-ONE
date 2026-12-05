@@ -127,6 +127,8 @@ jobs:
             tests/unit/handlers/commands/test_hotword_commands.py \
             tests/unit/handlers/test_bot_handler_dispatch.py \
             tests/unit/handlers/button/strategies/test_hotword_strategy.py \
+            tests/unit/web/test_system_router.py \
+            tests/unit/web/test_websocket_router.py \
             tests/unit/middlewares/test_sender.py \
             tests/unit/middlewares/test_sender_batch.py \
             tests/unit/middlewares/test_sender_channel_dispatch.py \
