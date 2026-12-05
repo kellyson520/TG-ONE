@@ -55,6 +55,7 @@ def fast_hamming_64(a: int, b: int) -> int:
 _TRANS_TABLE_KEEP_NUMS = str.maketrans({c: None for c in string.punctuation + "\n\r\t"})
 _TRANS_TABLE_NO_NUMS = str.maketrans({c: None for c in string.punctuation + string.digits + "\n\r\t"})
 _RE_URL_MENTION = re.compile(r"http[s]?://\S+|@\w+|#\w+", re.I)
+_RE_CJK = re.compile(r"([\u4e00-\u9fff])")
 
 def clean_text_for_hash(text: str, strip_numbers: bool = False) -> str:
     """
@@ -75,7 +76,7 @@ def clean_text_for_hash(text: str, strip_numbers: bool = False) -> str:
         
     # 3. CJK 处理: 给中日韩字符增加空格以便后续分词 (如果 SimHash 使用 split())
     # 或者直接在 SimHash 中处理。这里我们采用简单的转换。
-    text = re.sub(r'([\u4e00-\u9fff])', r' \1 ', text)
+    text = _RE_CJK.sub(r" \1 ", text)
     
     # 4. 归一化空白与大小写
     return " ".join(text.split()).lower()
@@ -99,13 +100,16 @@ def compute_text_fingerprint(text: str, ngram: int = 3) -> Optional[int]:
     cleaned = clean_text_for_hash(text)
     return calculate_simhash(cleaned)
 
+_HAS_BIT_COUNT = hasattr(int, "bit_count")
+
+
 def hamming_distance64(a: int, b: int) -> int:
     """计算 64 位汉明距离 (带 Fallback)"""
     if _HAS_NUMBA:
         return fast_hamming_64(a, b)
-    
+
     xor_val = (a ^ b) & 0xFFFFFFFFFFFFFFFF
-    if hasattr(int, "bit_count"):
+    if _HAS_BIT_COUNT:
         return xor_val.bit_count()
     
     count = 0

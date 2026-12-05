@@ -105,23 +105,42 @@ async def handle_dedup_scan_command(event, parts):
     """手动触发去重扫描"""
     from services.session_service import session_manager
     msg = await event.respond("⏳ 正在扫描重复消息...", parse_mode="md")
-    
+
     duplicates = await session_manager.scan_duplicate_messages(event)
-    
-    report = "**🗑️ 去重扫描完成**\n\n"
+
+    # 大频道扫出上千组时，原来的字符串拼接既慢又会撞 Telegram 4096 字上限，
+    # 这里改成：按条数排序 → 只列前 MAX_GROUPS 组 → 其余合并成一行摘要。
+    MAX_GROUPS = 30
+    MAX_CHARS = 3500
+    lines = ["**🗑️ 去重扫描完成**", ""]
+    used = sum(len(x) + 1 for x in lines)
     if duplicates:
+        ranked = sorted(duplicates.items(), key=lambda kv: -len(kv[1]))
         total = 0
-        for sig, msg_ids in duplicates.items():
-            count = len(msg_ids)
-            report += f"- `{sig[:8]}`: {count} 条\n"
-            total += count
-        if total == 0:
-             report += "没有发现重复消息。"
+        shown = 0
+        for sig, msg_ids in ranked:
+            total += len(msg_ids)
+            if shown >= MAX_GROUPS:
+                continue
+            line = f"- `{sig[:8]}`: {len(msg_ids)} 条"
+            if used + len(line) + 1 > MAX_CHARS:
+                break
+            lines.append(line)
+            used += len(line) + 1
+            shown += 1
+        if shown < len(ranked):
+            lines.append(f"- …另有 {len(ranked) - shown} 组未列出")
+        if total:
+            lines.append("")
+            lines.append(f"合计 {total} 条重复，共 {len(ranked)} 组")
+        else:
+            lines.append("没有发现重复消息。")
     else:
-        report += "没有发现重复消息。"
-        
-    await msg.edit(report)
-    
+        lines.append("没有发现重复消息。")
+
+    await msg.edit("\n".join(lines))
+
+
 async def handle_dedup_command(event):
     # Same as above.
     pass
