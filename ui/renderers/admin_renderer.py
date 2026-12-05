@@ -18,6 +18,25 @@ class AdminRenderer(BaseRenderer):
         except (TypeError, ValueError):
             return f"读取失败: 非法值 {size_mb!r}"
 
+    @staticmethod
+    def _m(source: Dict[str, Any], key: str, *, unit: str = "", digits: int | None = None,
+           source_name: str = "数据") -> str:
+        """取一个指标值；缺了就说缺哪个字段，绝不用 0 / N/A / Unknown 冒充。
+
+        为什么不用默认值：面板上显示 0.0% 的 CPU 和「真的 0%」看起来完全一样，
+        这比光秃秃的 Unknown 更危险 —— 用户会以为是真数据。
+        """
+        value = (source or {}).get(key)
+        if value is None:
+            return f"未采集（{source_name}.{key} 缺失）"
+        try:
+            num = float(value)
+        except (TypeError, ValueError):
+            return f"读取失败: {value!r}"
+        if digits is None:
+            return f"{num:g}{unit}"
+        return f"{num:.{digits}f}{unit}"
+
     def render_system_hub(self, data: Dict[str, Any]) -> ViewResult:
         """渲染系统设置中心主页"""
         return (self.new_builder()
@@ -190,17 +209,25 @@ class AdminRenderer(BaseRenderer):
         builder.set_title("转发分析面板", icon="📊")
         builder.add_breadcrumb(["首页", "分析中心"])
         
+        trend = overview.get('trend') or {}
+        trend_text = trend.get('text')
+        if trend_text is None:
+            trend_line = "未采集（overview.trend 缺失）"
+        else:
+            pct = trend.get('percentage')
+            trend_line = f"{trend_text} ({pct if pct is not None else '百分比缺失'}%)"
+
         builder.add_section("今日转发流", [
             f"总计转发: {today_total} 条",
-            f"环比昨日: {overview.get('trend', {}).get('text', 'N/A')} ({overview.get('trend', {}).get('percentage', 0)}%)",
-            f"存储占用: {overview.get('data_size_mb', 0.0):.1f} MB"
+            f"环比昨日: {trend_line}",
+            f"存储占用: {self._m(overview, 'data_size_mb', unit=' MB', digits=1, source_name='overview')}"
         ], icon="📈")
         
         top_type = data.get('top_type', {})
         if top_type:
             builder.add_section("内容偏好", [
-                f"最热门类型: {top_type.get('type', 'Unknown')} ({top_type.get('count', 0)}次)",
-                f"占比: {top_type.get('percentage', 0):.1f}%"
+                f"最热门类型: {self._m(top_type, 'type', source_name='top_type')} ({self._m(top_type, 'count', source_name='top_type')}次)",
+                f"占比: {self._m(top_type, 'percentage', unit='%', digits=1, source_name='top_type')}"
             ], icon="🎯")
             
         builder.add_button("详细分时统计", action="new_menu:detailed_analytics", icon="📊")
@@ -222,21 +249,21 @@ class AdminRenderer(BaseRenderer):
         builder.add_breadcrumb(["首页", "分析", "性能"])
         
         builder.add_status_grid({
-            "CPU": f"{sr.get('cpu_percent', 0):.1f}%",
-            "内存": f"{sr.get('memory_percent', 0):.1f}%",
-            "状态": sr.get('status', 'Unknown')
+            "CPU": self._m(sr, 'cpu_percent', unit='%', digits=1, source_name='system_resources'),
+            "内存": self._m(sr, 'memory_percent', unit='%', digits=1, source_name='system_resources'),
+            "状态": self._m(sr, 'status', source_name='system_resources')
         })
         
         builder.add_section("转发引擎效能", [
-            f"转发成功率: {pf.get('success_rate', 0):.1f}%",
-            f"平均响应时间: {pf.get('avg_response_time', 0)}s",
-            f"当前 TPS: {pf.get('current_tps', 0)}"
+            f"转发成功率: {self._m(pf, 'success_rate', unit='%', digits=1, source_name='performance')}",
+            f"平均响应时间: {self._m(pf, 'avg_response_time', unit='s', source_name='performance')}",
+            f"当前 TPS: {self._m(pf, 'current_tps', source_name='performance')}"
         ], icon="⚡")
         
         builder.add_section("调度队列负荷", [
-            f"活跃队列: {qs.get('active_queues', 0)}",
-            f"平均任务延迟: {qs.get('avg_delay', 'N/A')}",
-            f"错误率: {qs.get('error_rate', '0%')}"
+            f"活跃队列: {self._m(qs, 'active_queues', source_name='queue_status')}",
+            f"平均任务延迟: {self._m(qs, 'avg_delay', unit='s', source_name='queue_status')}",
+            f"错误率: {self._m(qs, 'error_rate', unit='%', source_name='queue_status')}"
         ], icon="📥")
         
         builder.add_button("刷新面板", "new_menu:performance_analysis", icon=UIStatus.SYNC)

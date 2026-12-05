@@ -192,3 +192,33 @@ def test_rw_ratio_states_read_only_explicitly():
 def test_rw_ratio_states_no_data_explicitly():
     profiler = QueryProfiler()
     assert "未采集" in profiler.get_rw_ratio()
+
+
+# ---------------------------------------------------------------- 假 0 也是黑箱
+def test_metric_helper_reports_missing_field():
+    text = AdminRenderer._m({}, "cpu_percent", source_name="system_resources")
+    assert text == "未采集（system_resources.cpu_percent 缺失）"
+
+
+def test_metric_helper_formats_real_value():
+    assert AdminRenderer._m({"cpu_percent": 12.34}, "cpu_percent", unit="%", digits=1) == "12.3%"
+    assert AdminRenderer._m({"n": 5}, "n") == "5"
+
+
+def test_metric_helper_reports_garbage():
+    assert "读取失败" in AdminRenderer._m({"x": "abc"}, "x")
+
+
+def test_analysis_panel_does_not_fake_zero():
+    """缺指标时必须说缺什么，不能显示 0.0%（看起来像真数据）。"""
+    view = AdminRenderer().render_performance_analysis({})
+    assert "未采集" in view.text
+    assert "0.0%" not in view.text
+    assert "N/A" not in view.text
+
+
+def test_analysis_hub_does_not_fake_zero():
+    view = AdminRenderer().render_analytics_hub({"overview": {}, "top_type": {}})
+    assert "未采集" in view.text
+    assert "N/A" not in view.text
+    assert "Unknown" not in view.text
