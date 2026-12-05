@@ -318,8 +318,8 @@ async def test_get_messages_entity_recovery_propagates_flood_wait(monkeypatch):
     from services import queue_service as qs
 
     monkeypatch.setattr("services.queue_service.asyncio.sleep", AsyncMock())
-    qs._ENTITY_WARM_LAST_TS = 0.0
-    qs._ENTITY_WARM_LOCK = None
+    qs._ENTITY_WARM_LAST_TS.clear()
+    qs._ENTITY_WARM_LOCKS.clear()
 
     client = AsyncMock()
     client.get_messages.side_effect = ValueError("Could not find the input entity for Peer")

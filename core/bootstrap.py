@@ -179,6 +179,67 @@ class Bootstrap:
         logger.info(f'机器人客户端已启动: {me_bot.first_name} (@{me_bot.username})')
 
         await self._warm_entity_cache()
+        await self._register_send_channels()
+
+    async def _preflight_bot_channel(self, sources) -> tuple:
+        """bot 通道放量前的体检：它到底能不能读源。
+
+        copyMessage / forwardMessages 都要求发送方**看得见源消息**：频道要管理员、
+        超级群要成员。看不见就注册，等于把一半流量送进 100% 失败。
+        """
+        if not sources:
+            return False, "SEND_CHANNEL_BOT_SOURCES 为空（bot 一条也不发）"
+        for src in sorted(sources):
+            try:
+                msgs = await self.bot_client.get_messages(int(src), limit=1)
+                if not msgs:
+                    return False, f"bot 读不到源 {src}（空结果）"
+            except Exception as e:
+                return False, f"bot 读源 {src} 失败: {type(e).__name__}: {e}"
+        return True, "ok"
+
+    async def _register_send_channels(self) -> None:
+        """注册额外发送通道（默认不注册任何额外通道 = 与历史行为一致）。"""
+        from services.send_channel import (
+            CHANNEL_BOT,
+            MODE_USER_ONLY,
+            SendChannel,
+            bot_source_whitelist,
+            channel_mode,
+            send_channels,
+            split_weights,
+        )
+
+        mode = channel_mode()
+        if mode == MODE_USER_ONLY:
+            # 启动早期 INFO 会被吞（实测），所以 print 到控制台
+            print("[CHANNEL] mode=user_only，单通道（未启用多通道）", flush=True)
+            return
+
+        sources = bot_source_whitelist()
+        ok, reason = await self._preflight_bot_channel(sources)
+        disable_on_error = bool(getattr(settings, "SEND_CHANNEL_BOT_DISABLE_ON_ERROR", True))
+        if not ok:
+            msg = "bot 通道 preflight 未通过: %s" % reason
+            print("[CHANNEL] " + msg, flush=True)
+            logger.error(msg)
+            if disable_on_error:
+                return
+
+        _, bot_weight = split_weights()
+        send_channels.register(
+            SendChannel(
+                name=CHANNEL_BOT,
+                client=self.bot_client,
+                weight=bot_weight or 1,
+                sources=frozenset(sources),
+            )
+        )
+        print(
+            "[CHANNEL] mode=%s 已注册 bot 通道 weight=%s sources=%d 个 -> %s"
+            % (mode, bot_weight or 1, len(sources), send_channels.describe()),
+            flush=True,
+        )
 
     async def _warm_entity_cache(self) -> None:
         """预热实体缓存：把会话列表拉一遍，补全 user/bot 的 access_hash。

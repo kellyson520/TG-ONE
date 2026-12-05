@@ -129,8 +129,11 @@ jobs:
             tests/unit/handlers/button/strategies/test_hotword_strategy.py \
             tests/unit/middlewares/test_sender.py \
             tests/unit/middlewares/test_sender_batch.py \
+            tests/unit/middlewares/test_sender_channel_dispatch.py \
             tests/unit/services/test_queue_service_batch.py \
             tests/unit/services/test_queue_service_entity_recovery.py \
+            tests/unit/services/test_send_channel.py \
+            tests/unit/services/test_queue_channel_scope.py \
             tests/unit/services/test_session_history_backpressure.py \
             tests/unit/core/test_settings_batch_alias.py \
             tests/unit/services/test_smart_buffer.py \
