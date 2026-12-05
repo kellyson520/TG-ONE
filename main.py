@@ -43,7 +43,63 @@ def _loop_exc_signature(exception, message) -> str:
     return "NoException|%s" % (str(message or "")[:120])
 
 
-def _record_loop_exception(logger, context) -> None:
+def _task_chain_labels(task, max_depth: int = 60):
+    """沿 `_fut_waiter` 把一条「等谁」的链展开成可读标签。
+
+    RecursionError 的堆栈只告诉我们 `Timeout._on_timeout → task.cancel()` 递归 990 层，
+    看不到是谁把任务套了 990 层。这个函数就是用来点亮那条链的。
+    """
+    labels = []
+    cur = task
+    depth = 0
+    while cur is not None and depth < max_depth:
+        try:
+            coro = cur.get_coro() if hasattr(cur, "get_coro") else None
+        except Exception:
+            coro = None
+        if coro is not None:
+            name = getattr(coro, "__qualname__", None) or type(coro).__name__
+            code = getattr(coro, "cr_code", None)
+            loc = "-"
+            if code is not None:
+                loc = "%s:%s" % (str(code.co_filename).rsplit("/", 1)[-1], code.co_firstlineno)
+            labels.append("%s@%s" % (name, loc))
+        else:
+            labels.append("<无协程 %s>" % type(cur).__name__)
+        cur = getattr(cur, "_fut_waiter", None)
+        depth += 1
+    return labels
+
+
+def _dump_deepest_task_chains(loop, logger, top_n: int = 3, max_tasks: int = 300) -> None:
+    """打印最深的几条 await 链。只在 RecursionError 首次记录时调用。"""
+    if loop is None:  # 拿不到 loop 就安静退出，不要给异常处理器加噪音
+        return
+    try:
+        tasks = list(asyncio.all_tasks(loop))[:max_tasks]
+    except Exception as e:
+        logger.warning("任务链诊断失败（拿不到任务列表）: %r", e)
+        return
+    if not tasks:
+        logger.warning("任务链诊断: 没有可枚举的活跃任务")
+        return
+
+    scored = []
+    for task in tasks:
+        depth, cur = 0, task
+        while cur is not None and depth < 2000:
+            cur = getattr(cur, "_fut_waiter", None)
+            depth += 1
+        scored.append((depth, task))
+    scored.sort(key=lambda item: -item[0])
+
+    logger.error("任务链诊断: 活跃任务 %d 个，最深 %d 层", len(tasks), scored[0][0])
+    for depth, task in scored[:top_n]:
+        chain = _task_chain_labels(task)
+        logger.error("  深度=%d: %s", depth, " -> ".join(chain))
+
+
+def _record_loop_exception(logger, context, loop=None) -> None:
     """记录一次事件循环未处理异常（首个带堆栈，后续只计数）。
 
     单独成函数是为了能单测 —— 这段代码在 `if __name__ == '__main__'` 块里时完全无法验证。
@@ -64,6 +120,10 @@ def _record_loop_exception(logger, context) -> None:
         logger.error(
             "事件循环未处理异常(首次记录，含堆栈): %s | 句柄=%s", signature, brief, exc_info=exc_info,
         )
+        # 递归类异常只靠堆栈看不出「谁套了谁」（堆栈里全是同一行重复 990 次），
+        # 这里补一次任务链快照。
+        if isinstance(exception, RecursionError):
+            _dump_deepest_task_chains(loop, logger)
     elif seen <= _LOOP_EXC_WARN_LIMIT:
         logger.warning("事件循环未处理异常(重复 #%d): %s | 句柄=%s", seen, signature, brief)
     else:
@@ -230,7 +290,7 @@ if __name__ == '__main__':
             try:
                 # [FIX] 原来是 f"...{str(context)[:800]}" —— 只有句柄 repr，没有堆栈，
                 # 线上 12 次 RecursionError 全靠这句日志，等于什么都没记下来。
-                _record_loop_exception(logger, context)
+                _record_loop_exception(logger, context, loop=loop)
             except Exception:
                 pass
         finally:
