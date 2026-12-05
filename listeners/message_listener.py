@@ -166,8 +166,49 @@ async def _preprocess_event(event):
     return chat_display
 
 
-async def _enqueue_normal_message(event, get_chat_priority):
-    """计算优先级并写入普通消息队列"""
+def _setup_monitored_cache():
+    """缓存「已启用规则覆盖的源会话」集合，供入队前过滤。
+
+    用户账号在几百个会话里；不加过滤就会给每条消息建任务，worker 全量
+    get_messages 后大部分会话根本取不到消息（已退出/被限制/已删除），
+    表现为每小时几百条 "Source message not found"。取不到集合时**放行**
+    （fail-open）——宁可多建任务，也不能漏掉真规则的消息。
+    """
+    state = {"ids": None, "last": 0.0}
+
+    async def _get_monitored_chats():
+        now = time.time()
+        if state["ids"] is None or now - state["last"] > 15:
+            try:
+                state["ids"] = await container.rule_repo.get_monitored_chat_ids()
+                state["last"] = now
+            except Exception as e:
+                logger.warning(f"Monitored chats 刷新失败（本轮放行）: {e}")
+                return None
+        return state["ids"]
+
+    return _get_monitored_chats
+
+
+def _should_enqueue(chat_id: int, monitored) -> bool:
+    """monitored 为 None 表示「查不到，放行」；否则必须命中已启用规则的源会话。"""
+    if monitored is None:
+        return True
+    return chat_id in monitored
+
+
+async def _enqueue_normal_message(event, get_chat_priority, get_monitored_chats=None):
+    """计算优先级并写入普通消息队列（未配置规则的会话直接跳过）"""
+    if get_monitored_chats is not None:
+        monitored = await get_monitored_chats()
+        if not _should_enqueue(event.chat_id, monitored):
+            # 这些会话每来一条消息就建任务、再全量 get_messages，纯属浪费配额
+            if error_limiter.should_log(f"unmonitored:{event.chat_id}"):
+                logger.info(
+                    "[监听器] 未配置规则，跳过入队: chat=%s（同类日志 60s 一条）",
+                    event.chat_id,
+                )
+            return
     payload = {
         "chat_id": event.chat_id,
         "message_id": event.id,
@@ -213,6 +254,7 @@ async def setup_listeners(user_client: Any, bot_client: Any) -> None:
     bot_id = await _resolve_bot_id(bot_client)
     should_process = _create_should_process_filter(bot_id)
     get_chat_priority = _setup_priority_cache()
+    get_monitored_chats = _setup_monitored_cache()
 
     @user_client.on(events.NewMessage(func=should_process))
     async def user_message_listener(event):
@@ -229,7 +271,7 @@ async def setup_listeners(user_client: Any, bot_client: Any) -> None:
                 await _handle_download_mode(event, user_session)
                 return
 
-            await _enqueue_normal_message(event, get_chat_priority)
+            await _enqueue_normal_message(event, get_chat_priority, get_monitored_chats)
         except Exception as e:
             from core.helpers.id_utils import get_display_name_async
             chat_display = await get_display_name_async(event.chat_id)

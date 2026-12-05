@@ -49,10 +49,14 @@ class ForwardManager:
     async def get_channel_rules(self):
         """获取频道规则列表"""
         try:
-            from services.rule_service import RuleQueryService
+            # 原来写的是 `await RuleQueryService.get_all_rules_with_chats()` —— 类上调用
+            # 实例方法，必然 TypeError: missing 1 required positional argument: 'self'
+            # （线上日志 225 条 Traceback 的元凶之一，规则菜单整个不可用）。
+            # get_all_rules_with_chats 是实例方法，标准入口是 container.rule_query_service。
+            from core.container import container
 
             logger.info("正在从数据库查询转发规则...")
-            rules = await RuleQueryService.get_all_rules_with_chats()
+            rules = await container.rule_query_service.get_all_rules_with_chats()
             logger.info(f"从数据库获取到 {len(rules)} 个转发规则")
             return rules
         except Exception as e:

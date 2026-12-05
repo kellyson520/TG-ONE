@@ -17,6 +17,33 @@ from filters.delay_filter import RescheduleTaskException
 
 logger = get_logger(__name__)
 
+class _ChatLogLimiter:
+    """按 chat 聚合重复告警。
+
+    线上每小时 300+ 条「源消息确实不存在」，一个会话就占 240 条 —— 同一条事实
+    在刷屏，真正的异常反而被淹掉。这里每个 chat 每 interval 秒只放行一次，
+    并把期间被压掉的次数一起报出来（不丢信息，只是换了个说法）。
+    """
+
+    def __init__(self, interval: float = 300.0):
+        self.interval = interval
+        self._last: dict = {}
+        self._suppressed: dict = {}
+
+    def should_log(self, key) -> tuple:
+        now = time.time()
+        last = self._last.get(key, 0.0)
+        if now - last >= self.interval:
+            suppressed = self._suppressed.pop(key, 0)
+            self._last[key] = now
+            return True, suppressed
+        self._suppressed[key] = self._suppressed.get(key, 0) + 1
+        return False, 0
+
+
+_source_miss_limiter = _ChatLogLimiter(300.0)
+
+
 class WorkerService:
     def __init__(self, client, task_repo, pipeline, downloader=None):
         self.client = client
@@ -484,10 +511,14 @@ class WorkerService:
             valid_messages = [messages]
 
         if not valid_messages:
-            logger.warning(
-                f"[Fetch] 源消息确实不存在 chat={chat_id} ids={len(all_message_ids)} "
-                f"原始返回={type(messages).__name__} 条目={len(messages) if isinstance(messages, list) else 1}"
-            )
+            _should, _suppressed = _source_miss_limiter.should_log(chat_id)
+            if _should:
+                _extra = f"（近 5 分钟同类告警另有 {_suppressed} 次）" if _suppressed else ""
+                logger.warning(
+                    f"[Fetch] 源消息确实不存在 chat={chat_id} ids={len(all_message_ids)} "
+                    f"原始返回={type(messages).__name__} 条目={len(messages) if isinstance(messages, list) else 1}"
+                    f"{_extra}"
+                )
             await self._fail_group(all_related_tasks, "Source message not found")
             return ([], [])
 
