@@ -99,30 +99,59 @@ _pragma_cache: Dict[str, Any] = {"at": 0.0, "value": {}}
 _PRAGMA_CACHE_TTL = 30.0
 
 
-def _snapshot_engine(engine) -> Dict[str, Any]:
-    try:
-        with engine.connect() as conn:
-            from sqlalchemy import text
-            row = conn.execute(text(
-                "SELECT (SELECT * FROM pragma_cache_size), "
-                "(SELECT * FROM pragma_mmap_size), "
-                "(SELECT * FROM pragma_temp_store), "
-                "(SELECT * FROM pragma_journal_mode)"
-            )).fetchone()
-        # cache_size 负数 = KB
-        cache_raw = int(row[0]) if row and row[0] is not None else 0
-        return {
-            "cache_mb": round(abs(cache_raw) / 1024, 1) if cache_raw else None,
-            "mmap_mb": round(int(row[1]) / 2**20, 1) if row and row[1] is not None else None,
-            "temp_store": "MEMORY" if str(row[2]) == "2" else ("FILE" if str(row[2]) == "1" else str(row[2])),
-            "journal_mode": str(row[3]).upper() if row and row[3] is not None else None,
-        }
-    except Exception as exc:  # 拿不到就报错，不要假装有值
-        return {"error": "%s: %s" % (type(exc).__name__, exc)}
+# 这些 PRAGMA 是**每连接**的，所以必须从池里借一条真连接来读，
+# 不能用 `SELECT * FROM pragma_xxx`（不是所有 SQLite 构建都提供这些表值函数，
+# 线上实测 `no such table: pragma_mmap_size`）。
+_PRAGMA_QUERIES = {
+    "cache_size": "PRAGMA cache_size",
+    "mmap_size": "PRAGMA mmap_size",
+    "temp_store": "PRAGMA temp_store",
+    "journal_mode": "PRAGMA journal_mode",
+}
+
+
+def _format_pragmas(raw: Dict[str, Any]) -> Dict[str, Any]:
+    """把 PRAGMA 原始值翻成人看的档位。cache_size 负数 = KB。"""
+    out: Dict[str, Any] = {}
+    cache_raw = raw.get("cache_size")
+    if cache_raw is not None:
+        out["cache_mb"] = round(abs(int(cache_raw)) / 1024, 1)
+    mmap_raw = raw.get("mmap_size")
+    if mmap_raw is not None:
+        out["mmap_mb"] = round(int(mmap_raw) / 2**20, 1)
+    temp_raw = raw.get("temp_store")
+    if temp_raw is not None:
+        out["temp_store"] = {"2": "MEMORY", "1": "FILE", "0": "DEFAULT"}.get(str(temp_raw), str(temp_raw))
+    journal_raw = raw.get("journal_mode")
+    if journal_raw is not None:
+        out["journal_mode"] = str(journal_raw).upper()
+    return out
+
+
+def _read_pragmas_sync(engine) -> Dict[str, Any]:
+    from sqlalchemy import text
+    with engine.connect() as conn:
+        raw = {}
+        for name, sql in _PRAGMA_QUERIES.items():
+            row = conn.execute(text(sql)).fetchone()
+            if row is not None:
+                raw[name] = row[0]
+    return _format_pragmas(raw)
+
+
+async def _read_pragmas_async(engine) -> Dict[str, Any]:
+    from sqlalchemy import text
+    async with engine.connect() as conn:
+        raw = {}
+        for name, sql in _PRAGMA_QUERIES.items():
+            row = (await conn.execute(text(sql))).fetchone()
+            if row is not None:
+                raw[name] = row[0]
+    return _format_pragmas(raw)
 
 
 def read_sqlite_pragmas(force: bool = False) -> Dict[str, Any]:
-    """主库 + 热词库实际生效的 PRAGMA，30 秒缓存（/healthz 会被频繁轮询）。"""
+    """同步取主库档位（热词库是 async 引擎，见 read_sqlite_pragmas_async）。"""
     now = time.monotonic()
     if not force and _pragma_cache["value"] and now - _pragma_cache["at"] < _PRAGMA_CACHE_TTL:
         return dict(_pragma_cache["value"])
@@ -130,18 +159,35 @@ def read_sqlite_pragmas(force: bool = False) -> Dict[str, Any]:
     snapshot: Dict[str, Any] = {}
     try:
         from core.db_factory import DbFactory
-        snapshot["forward"] = _snapshot_engine(DbFactory.get_engine())
+        snapshot["forward"] = _read_pragmas_sync(DbFactory.get_engine())
+    except Exception as exc:
+        snapshot["forward"] = {"error": "%s: %s" % (type(exc).__name__, exc)}
+
+    _pragma_cache["at"] = now
+    _pragma_cache["value"] = dict(snapshot)
+    return snapshot
+
+
+async def read_sqlite_pragmas_async(force: bool = False) -> Dict[str, Any]:
+    """主库 + 热词库的档位。热词库是 AsyncEngine，必须在协程里 await 借连接，
+    直接拿 `.sync_engine` 会 `MissingGreenlet`（线上实测）。"""
+    now = time.monotonic()
+    if not force and _pragma_cache["value"] and now - _pragma_cache["at"] < _PRAGMA_CACHE_TTL:
+        return dict(_pragma_cache["value"])
+
+    snapshot: Dict[str, Any] = {}
+    try:
+        from core.db_factory import DbFactory
+        snapshot["forward"] = _read_pragmas_sync(DbFactory.get_engine())
     except Exception as exc:
         snapshot["forward"] = {"error": "%s: %s" % (type(exc).__name__, exc)}
 
     try:
         from core.db_factory import DbFactory
-        hot_engine = DbFactory.get_hotword_async_engine()
-        sync_engine = getattr(hot_engine, "sync_engine", hot_engine)
-        snapshot["hotwords"] = _snapshot_engine(sync_engine)
+        snapshot["hotwords"] = await _read_pragmas_async(DbFactory.get_hotword_async_engine())
     except Exception as exc:
         snapshot["hotwords"] = {"error": "%s: %s" % (type(exc).__name__, exc)}
 
     _pragma_cache["at"] = now
-    _pragma_cache["value"] = snapshot
-    return dict(snapshot)
+    _pragma_cache["value"] = dict(snapshot)
+    return snapshot

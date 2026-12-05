@@ -65,35 +65,58 @@ class TestReadMemoryInfo:
 
 
 class TestSqlitePragmaSnapshot:
-    def test_reads_negative_cache_size_as_kb(self, monkeypatch):
+    def test_reads_negative_cache_size_as_kb(self):
         """cache_size 负数 = KB；-30720 必须报 30.0MB，不能报 0.03MB"""
-        class FakeConn:
-            def __enter__(self):
-                return self
-
-            def __exit__(self, *a):
-                return False
-
-            def execute(self, *a, **k):
-                class R:
-                    def fetchone(self):
-                        return (-30720, 256901120, "2", "wal")
-                return R()
-
-        class FakeEngine:
-            def connect(self):
-                return FakeConn()
-
-        snap = mi._snapshot_engine(FakeEngine())
+        snap = mi._format_pragmas({
+            "cache_size": -30720,
+            "mmap_size": 256901120,
+            "temp_store": 2,
+            "journal_mode": "wal",
+        })
         assert snap["cache_mb"] == 30.0
         assert snap["mmap_mb"] == 245.0
         assert snap["temp_store"] == "MEMORY"
         assert snap["journal_mode"] == "WAL"
 
-    def test_engine_error_is_reported_not_faked(self):
+    def test_missing_pragmas_are_omitted_not_faked(self):
+        """取不到的项就不出现，不能填 0 冒充真值"""
+        snap = mi._format_pragmas({"cache_size": -8000})
+        assert snap == {"cache_mb": 7.8}   # -8000 KB = 7.8125 MB
+
+    def test_engine_error_is_reported_not_faked(self, monkeypatch):
         class Boom:
             def connect(self):
                 raise RuntimeError("db gone")
 
-        snap = mi._snapshot_engine(Boom())
-        assert "error" in snap and "db gone" in snap["error"]
+        monkeypatch.setattr("core.db_factory.DbFactory.get_engine", classmethod(lambda cls: Boom()))
+        mi._pragma_cache["value"] = {}
+        snap = mi.read_sqlite_pragmas(force=True)
+        assert "error" in snap["forward"] and "db gone" in snap["forward"]["error"]
+
+    @pytest.mark.asyncio
+    async def test_async_engine_uses_await_not_sync_connect(self, monkeypatch):
+        """热词库是 AsyncEngine：必须 await 借连接，拿 .sync_engine 会 MissingGreenlet"""
+        class FakeResult:
+            def fetchone(self):
+                return (-30720,)
+
+        class FakeAsyncConn:
+            async def execute(self, *a, **k):
+                return FakeResult()
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *a):
+                return False
+
+        class FakeAsyncEngine:
+            def connect(self):
+                return FakeAsyncConn()
+
+        monkeypatch.setattr("core.db_factory.DbFactory.get_engine", classmethod(lambda cls: object()))
+        monkeypatch.setattr("core.db_factory.DbFactory.get_hotword_async_engine",
+                            classmethod(lambda cls: FakeAsyncEngine()))
+        mi._pragma_cache["value"] = {}
+        snap = await mi.read_sqlite_pragmas_async(force=True)
+        assert snap["hotwords"]["cache_mb"] == 30.0
