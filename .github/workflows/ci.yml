@@ -143,6 +143,7 @@ jobs:
             tests/unit/core/test_settings_batch_alias.py \
             tests/unit/services/test_smart_buffer.py \
             tests/unit/services/test_forward_log_writer.py \
+            tests/unit/services/test_dedup_scan_perf.py \
             tests/unit/services/test_queue_service_cache_limits.py \
             tests/unit/core/test_logging_optim.py \
             tests/unit/core/cache/test_unified_cache_memory_release.py \

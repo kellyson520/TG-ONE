@@ -13,13 +13,18 @@ class SessionDedupMixin:
 
     async def scan_duplicate_messages(self, event, progress_callback=None):
         chat_id = event.chat_id
-        user_id = event.sender_id
         cached_result = self._get_cached_scan_result(chat_id)
         if not progress_callback and cached_result:
             logger.info(f"💾 返回会话 {chat_id} 的去重扫描缓存结果")
             return cached_result
+        # 逐条消息的热路径：这两个 import 原本在循环体内，每处理一条消息都要走一次
+        import hashlib
+        from services.dedup import tools
+
         time_config = self.get_time_range(chat_id)
         begin_date, end_date, _, _ = parse_time_range_to_dates(time_config)
+        # 原本每条消息都做一次 end_date.replace(tzinfo=None)
+        end_dt = end_date.replace(tzinfo=None) if end_date else None
         duplicates = {}
         seen_sigs = {}
         processed = 0
@@ -27,28 +32,19 @@ class SessionDedupMixin:
         self._clear_scan_result(chat_id)
         try:
             async for message in client.iter_messages(chat_id, offset_date=begin_date, reverse=True):
-                if end_date and message.date > end_date.replace(tzinfo=None):
+                if end_dt and message.date > end_dt:
                     break
                 processed += 1
-                from services.dedup import tools
-                sig = tools.generate_content_hash(message)
-                if not sig:
-                    sig = tools.generate_signature(message)
+                sig = tools.generate_content_hash(message) or tools.generate_signature(message)
                 if sig:
-                    if sig in seen_sigs:
-                        if sig not in duplicates:
-                            duplicates[sig] = []
-                        duplicates[sig].append(message.id)
-                    else:
-                        seen_sigs[sig] = message.id
+                    # setdefault 一次查找同时拿到「首次出现的 id」并登记，替代原来的 in + 两次查表
+                    first_id = seen_sigs.setdefault(sig, message.id)
+                    if first_id != message.id:
+                        duplicates.setdefault(sig, []).append(message.id)
                 if progress_callback and processed % 100 == 0:
                     await progress_callback(processed, len(duplicates))
             session = self._get_user_session(chat_id)
-            sig_mapping = {}
-            for sig in duplicates:
-                import hashlib
-                short_id = hashlib.md5(sig.encode()).hexdigest()[:8]
-                sig_mapping[short_id] = sig
+            sig_mapping = {hashlib.md5(sig.encode()).hexdigest()[:8]: sig for sig in duplicates}
             session['sig_mapping'] = sig_mapping
             self._set_scan_result(chat_id, duplicates)
             logger.info(f"✅ 扫描完成: 处理 {processed} 条，发现 {len(duplicates)} 组重复内容 (映射数: {len(sig_mapping)})")
