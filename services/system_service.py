@@ -22,6 +22,44 @@ class SystemService:
         """注入数据库依赖 (由 Container 调用，打破循环依赖)"""
         self._db = db
 
+    def _ensure_deps(self) -> None:
+        """懒注入兜底：从 Container 补齐 _db。
+
+        为什么必须有这一层：本类是**模块级单例**（本文件底部
+        `system_service = SystemService()`），而 `set_db()` 是 Container 的 property
+        注入到它自己那份实例上的。任何在 Container 首次被访问之前直接 import 这个
+        单例的调用方（web_admin 路由、handler、admin_controller）拿到的 `_db` 就是
+        None —— 线上表现就是这一条：
+
+            Failed to get DB PRAGMA info: 'NoneType' object has no attribute 'get_session'
+
+        （被各方法自己的 try/except 接住，面板静默显示成「假配置」，真正的接线错误
+        被吞掉，只剩一行没有堆栈的 ERROR。）
+
+        这里是「补齐」而不是「防御性 getattr(None)」：能补就补，补不到就抛出带上下文的
+        错误，绝不再让 None 参与调用。
+        """
+        if self._db is not None:
+            return
+        try:
+            from core.container import get_container
+            container = get_container()
+        except Exception as e:  # pragma: no cover - 容器不可用属于启动期故障
+            raise RuntimeError("SystemService 依赖未注入且无法从 Container 补齐: %s" % e) from e
+        if self._db is None:
+            self._db = container.db
+        if self._db is None:  # pragma: no cover
+            raise RuntimeError("SystemService 拿不到 db（Container 未提供）")
+
+    @property
+    def db(self):
+        """数据库访问入口：未注入时先向 Container 补齐。"""
+        self._ensure_deps()
+        db = self._db
+        if db is None:  # pragma: no cover - _ensure_deps 已保证非空
+            raise RuntimeError("SystemService 拿不到 db（Container 未提供）")
+        return db
+
     def set_worker(self, worker):
         """注入 Worker 服务"""
         self._worker = worker
@@ -32,7 +70,7 @@ class SystemService:
             from models.system import SystemConfiguration
             from sqlalchemy import select
             
-            async with self._db.get_session() as s:
+            async with self.db.get_session() as s:
                 result = await s.execute(select(SystemConfiguration).filter_by(key="maintenance_mode"))
                 config = result.scalar_one_or_none()
                 return config and config.value.lower() == "true"
@@ -46,7 +84,7 @@ class SystemService:
             from models.system import SystemConfiguration
             from sqlalchemy import select
             
-            async with self._db.get_session() as s:
+            async with self.db.get_session() as s:
                 result = await s.execute(select(SystemConfiguration).filter_by(key="maintenance_mode"))
                 config = result.scalar_one_or_none()
                 
@@ -79,7 +117,7 @@ class SystemService:
         try:
             from models.system import SystemConfiguration
             from sqlalchemy import select
-            async with self._db.get_session() as s:
+            async with self.db.get_session() as s:
                 result = await s.execute(select(SystemConfiguration).limit(limit))
                 return result.scalars().all()
         except Exception as e:
@@ -91,7 +129,7 @@ class SystemService:
         try:
             from models.system import ErrorLog  # ErrorLog 定义在 models.system，非 models.models
             from sqlalchemy import select, desc
-            async with self._db.get_session() as s:
+            async with self.db.get_session() as s:
                 result = await s.execute(
                     select(ErrorLog).order_by(desc(ErrorLog.created_at)).limit(limit)
                 )
@@ -258,7 +296,7 @@ class SystemService:
             else:
                 # Standard 模式：执行 PRAGMA optimize
                 from sqlalchemy import text
-                async with self._db.get_session() as session:
+                async with self.db.get_session() as session:
                     await session.execute(text("PRAGMA optimize;"))
                     await session.commit()
             
@@ -354,7 +392,7 @@ class SystemService:
         from services.network.api_optimization import get_api_optimizer
         from core.algorithms.hll import GlobalHLL
         
-        async with self._db.get_session() as s:
+        async with self.db.get_session() as s:
             # 1. 基础规则统计
             stmt_count = select(func.count()).select_from(ForwardRule)
             rule_count = (await s.execute(stmt_count)).scalar() or 0
@@ -401,7 +439,7 @@ class SystemService:
             from models.models import RuleLog
             from sqlalchemy import select, func
             
-            async with self._db.get_session() as session:
+            async with self.db.get_session() as session:
                 # 检查最近 1 小时的失败数
                 one_hour_ago = datetime.now() - timedelta(hours=1)
                 stmt_total = select(func.count(RuleLog.id)).where(RuleLog.created_at >= one_hour_ago)
@@ -439,7 +477,7 @@ class SystemService:
             export_path = settings.TEMP_DIR / f"analytics_export_{int(time.time())}.csv"
             one_day_ago = datetime.now() - timedelta(days=1)
             
-            async with self._db.get_session() as session:
+            async with self.db.get_session() as session:
                 stmt = select(RuleLog).where(RuleLog.created_at >= one_day_ago).order_by(RuleLog.created_at.desc()).limit(1000)
                 logs = (await session.execute(stmt)).scalars().all()
                 
@@ -468,7 +506,7 @@ class SystemService:
         """获取 SQLite 的 PRAGMA 配置信息"""
         try:
             from sqlalchemy import text
-            async with self._db.get_session() as session:
+            async with self.db.get_session() as session:
                 # 获取 auto_vacuum
                 res_v = await session.execute(text("PRAGMA auto_vacuum;"))
                 auto_vacuum = res_v.scalar()
@@ -492,8 +530,10 @@ class SystemService:
                     "mmap_size": f"{int(mmap_size) / 1024 / 1024:.0f}MB" if mmap_size and int(mmap_size) > 0 else "0 (Disabled)"
                 }
         except Exception as e:
-            logger.error(f"Failed to get DB PRAGMA info: {e}")
-            return {'auto_vacuum': False, 'wal_mode': False, 'sync_mode': 'Unknown'}
+            # exc_info：这类失败以前只留一行没有堆栈的 ERROR，排查时等于瞎猜
+            logger.error(f"Failed to get DB PRAGMA info: {e}", exc_info=True)
+            return {'auto_vacuum': False, 'wal_mode': False, 'sync_mode': 'Unknown',
+                    'mmap_size': 'Unknown'}
 
 class GuardService:
     """
@@ -501,6 +541,7 @@ class GuardService:
     Fully asynchronous implementation.
     """
     def __init__(self):
+        self._db = None
         self._stop_event = asyncio.Event()
         self._guard_tasks = set()
         self._last_mtimes = {}
@@ -522,6 +563,38 @@ class GuardService:
         self._memory_warning_interval = 300.0
         self._last_memory_release_at = 0.0
         self._memory_release_interval = 300.0
+
+    def set_db(self, db):
+        """注入数据库依赖"""
+        self._db = db
+
+    def _ensure_deps(self) -> None:
+        """懒注入兜底：从 Container 补齐 _db（与 SystemService 同一个坑）。
+
+        GuardService 也是模块级单例（`guard_service = GuardService()`），而它原先连
+        `self._db` 都没有初始化过 —— `get_db_health()` 一跑就是
+        `AttributeError: 'GuardService' object has no attribute '_db'`。
+        """
+        if self._db is not None:
+            return
+        try:
+            from core.container import get_container
+            container = get_container()
+        except Exception as e:  # pragma: no cover - 启动期故障
+            raise RuntimeError("GuardService 依赖未注入且无法从 Container 补齐: %s" % e) from e
+        if self._db is None:
+            self._db = container.db
+        if self._db is None:  # pragma: no cover
+            raise RuntimeError("GuardService 拿不到 db（Container 未提供）")
+
+    @property
+    def db(self):
+        """数据库访问入口：未注入时先向 Container 补齐。"""
+        self._ensure_deps()
+        db = self._db
+        if db is None:  # pragma: no cover - _ensure_deps 已保证非空
+            raise RuntimeError("GuardService 拿不到 db（Container 未提供）")
+        return db
 
     def get_stats(self) -> Dict[str, Any]:
         """获取守护服务的当前统计状态"""
@@ -932,7 +1005,7 @@ class GuardService:
         """获取数据库健康状态 (Handler Purity 兼容)"""
         try:
             from sqlalchemy import text
-            async with self._db.get_session() as session:
+            async with self.db.get_session() as session:
                 # 简单的连接测试
                 await session.execute(text("SELECT 1"))
                 return {
@@ -940,7 +1013,7 @@ class GuardService:
                     'status': 'healthy'
                 }
         except Exception as e:
-            logger.error(f"数据库健康检查失败: {e}")
+            logger.error(f"数据库健康检查失败: {e}", exc_info=True)
             return {
                 'connected': False,
                 'status': 'error',

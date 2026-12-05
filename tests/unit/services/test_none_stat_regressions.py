@@ -100,3 +100,108 @@ def test_crud_raises_clear_error_when_container_unavailable():
         with pytest.raises(RuntimeError) as exc:
             svc._ensure_deps()
     assert "无法从 Container 补齐" in str(exc.value)
+
+
+# ---------------------------------------------------------------- 事故 3
+# services.system_service
+#     Failed to get DB PRAGMA info: 'NoneType' object has no attribute 'get_session'
+# 关联ID 070e1324-669a-4e1a-bc42-d551f1a20295
+# 根因同事故 2：SystemService / GuardService 都是模块级单例，set_db() 只注入到
+# Container 自己那份实例上；web_admin、handler、admin_controller 直接 import 单例来用，
+# _db 就一直是 None（GuardService 更彻底 —— 连 _db 都没初始化过），失败又被
+# try/except 接住降级成「假配置」，只剩一行没堆栈的 ERROR。
+def _fake_db(pragma_values):
+    """构造一个能 async with get_session() 的假 DatabaseManager。"""
+    session = MagicMock()
+    results = []
+    for value in pragma_values:
+        res = MagicMock()
+        res.scalar = MagicMock(return_value=value)
+        results.append(res)
+    session.execute = AsyncMock(side_effect=results)
+
+    db = MagicMock()
+    ctx = db.get_session.return_value
+    ctx.__aenter__ = AsyncMock(return_value=session)
+    ctx.__aexit__ = AsyncMock(return_value=False)
+    return db
+
+
+@pytest.mark.asyncio
+async def test_system_service_pragma_resolves_db_from_container():
+    from services.system_service import SystemService
+
+    svc = SystemService()
+    assert svc._db is None
+
+    fake_db = _fake_db([2, "wal", 1, 268435456])  # auto_vacuum / journal_mode / synchronous / mmap_size
+    fake_container = MagicMock()
+    fake_container.db = fake_db
+
+    with patch("core.container.get_container", return_value=fake_container), \
+            patch("services.system_service.logger.error") as error:
+        info = await svc.get_db_pragma_info()
+
+    error.assert_not_called()
+    assert svc._db is fake_db, "必须把 db 补上并缓存，否则下一次调用还会炸"
+    assert info["auto_vacuum"] is True
+    assert info["wal_mode"] is True
+    assert info["sync_mode"] == "NORMAL"
+    assert info["mmap_size"] == "256MB"
+
+
+@pytest.mark.asyncio
+async def test_system_service_keeps_injected_db():
+    from services.system_service import SystemService
+
+    svc = SystemService()
+    injected = _fake_db([0, "delete", 2, 0])
+    svc.set_db(injected)
+
+    with patch("core.container.get_container") as getter:
+        info = await svc.get_db_pragma_info()
+
+    getter.assert_not_called()
+    assert info["wal_mode"] is False
+    assert info["auto_vacuum"] is False, "auto_vacuum=0 必须读成 OFF"
+
+
+@pytest.mark.asyncio
+async def test_system_service_reports_wiring_error_not_none_type():
+    """容器都拿不到时，日志里必须是「补齐失败」，而不是 NoneType.get_session。"""
+    from services.system_service import SystemService
+
+    svc = SystemService()
+    with patch("core.container.get_container", side_effect=RuntimeError("container not ready")), \
+            patch("services.system_service.logger.error") as error:
+        info = await svc.get_db_pragma_info()
+
+    assert info == {"auto_vacuum": False, "wal_mode": False,
+                    "sync_mode": "Unknown", "mmap_size": "Unknown"}
+    logged = str(error.call_args[0][0])
+    assert "补齐" in logged and "NoneType" not in logged
+
+
+@pytest.mark.asyncio
+async def test_guard_service_db_health_without_injection():
+    """GuardService 原先连 self._db 都没有，get_db_health() 直接 AttributeError。"""
+    from services.system_service import GuardService
+
+    svc = GuardService()
+    session = MagicMock()
+    session.execute = AsyncMock(return_value=MagicMock())
+    db = MagicMock()
+    ctx = db.get_session.return_value
+    ctx.__aenter__ = AsyncMock(return_value=session)
+    ctx.__aexit__ = AsyncMock(return_value=False)
+
+    fake_container = MagicMock()
+    fake_container.db = db
+    with patch("core.container.get_container", return_value=fake_container), \
+            patch("services.system_service.logger.error") as error:
+        health = await svc.get_db_health()
+
+    error.assert_not_called()
+    assert health == {"connected": True, "status": "healthy"}
+    assert svc._db is db
+
