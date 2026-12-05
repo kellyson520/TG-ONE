@@ -6,6 +6,18 @@ from ui.constants import UIStatus
 class AdminRenderer(BaseRenderer):
     """系统管理与监控渲染器"""
 
+    @staticmethod
+    def _storage_fallback(data: Dict[str, Any]) -> str:
+        """老数据里只有 total_size_mb，也把它拼成可读字符串，绝不回到 Unknown。"""
+        resources = data.get('system_resources') or {}
+        size_mb = resources.get('total_size_mb')
+        if size_mb is None:
+            return "读取失败: 数据层未提供存储字段"
+        try:
+            return f"{float(size_mb):.1f} MB"
+        except (TypeError, ValueError):
+            return f"读取失败: 非法值 {size_mb!r}"
+
     def render_system_hub(self, data: Dict[str, Any]) -> ViewResult:
         """渲染系统设置中心主页"""
         return (self.new_builder()
@@ -14,7 +26,10 @@ class AdminRenderer(BaseRenderer):
             .add_section("基础能力管理", "管理项目的数据库备份、垃圾清理及底层存储优化。", icon="🛠️")
             .add_status_grid({
                 "数据库状态": ("正常", UIStatus.SUCCESS),
-                "存储占用": data.get('db_size', 'Unknown'),
+                # 原来是 data.get('db_size', 'Unknown') —— 数据层从来没提供 db_size，
+                # 于是面板长期显示「存储占用: Unknown」。现在读 storage_summary（真实遍历
+                # data/ 与 db 文件得出的数字），量不出来时显示失败原因而不是 Unknown。
+                "存储占用": data.get('storage_summary') or self._storage_fallback(data),
                 "核心引擎": ("运行中", UIStatus.SUCCESS)
             })
             .add_button("数据库维护", action="new_menu:db_optimization_center", icon=UIStatus.SYNC)
@@ -29,22 +44,50 @@ class AdminRenderer(BaseRenderer):
 
     def render_db_performance_monitor(self, data: Dict[str, Any]) -> ViewResult:
         """渲染数据库性能监控视图"""
-        metrics = data.get('dashboard', {}).get('system_metrics', {})
-        cpu = metrics.get('cpu_usage', {}).get('avg', 0)
-        mem = metrics.get('memory_usage', {}).get('avg', 0)
+        dashboard = data.get('dashboard', {}) or {}
+        metrics = dashboard.get('system_metrics', {}) or {}
+        query_metrics = dashboard.get('query_metrics', {}) or {}
+
+        def _metric(key: str, unit: str = "%") -> str:
+            """量不出来就说明为什么，绝不给一个看起来像真数据的 0 或 Unknown。"""
+            bucket = metrics.get(key) or {}
+            value = bucket.get('avg')
+            if value is None:
+                samples = bucket.get('samples') or bucket.get('count') or 0
+                return f"未采集（样本 {samples}）" if samples == 0 else "未采集（无 avg）"
+            try:
+                return f"{float(value):.1f}{unit}"
+            except (TypeError, ValueError):
+                return f"读取失败: {value!r}"
+
+        cpu = _metric('cpu_usage')
+        mem = _metric('memory_usage')
+        conn = _metric('connection_count', unit="")
+        # 原来读的是 data['rw_ratio']，而控制器传的是 {'dashboard': ...} —— 顶层永远没有这个键，
+        # 面板就一直是「读写配比: N/A」。现在从 query_metrics 里取真实计数。
+        rw_ratio = query_metrics.get('rw_ratio')
+        if not rw_ratio:
+            reads, writes = query_metrics.get('reads'), query_metrics.get('writes')
+            if reads is None or writes is None:
+                rw_ratio = "未采集（query_metrics 缺 reads/writes）"
+            elif not writes:
+                rw_ratio = f"{reads} : 0（只读）"
+            else:
+                rw_ratio = f"{reads / writes:.2f} : 1"
         
         return (self.new_builder()
             .set_title("数据库性能监控", icon=UIStatus.SEARCH)
             .add_breadcrumb(["首页", "系统", "性能监控"])
             .add_section("实时资源占用", [], icon="📊")
             .add_status_grid({
-                "CPU 负载": f"{cpu}%",
-                "内存占用": f"{mem}%",
-                "连接数": metrics.get('connection_count', {}).get('avg', 0)
+                "CPU 负载": cpu,
+                "内存占用": mem,
+                "连接数": conn
             })
             .add_section("查询效率分析", [
-                f"慢查询 (24h): {len(data.get('dashboard', {}).get('query_metrics', {}).get('slow_queries', []))} 条",
-                f"读写配比: {data.get('rw_ratio', 'N/A')}"
+                f"慢查询 (24h): {len(query_metrics.get('slow_queries') or [])} 条",
+                f"读写配比: {rw_ratio}",
+                f"读取次数: {query_metrics.get('reads', '未采集')} · 写入次数: {query_metrics.get('writes', '未采集')}"
             ], icon="⚡")
             .add_button("刷新面板", action="new_menu:refresh_db_performance", icon=UIStatus.SYNC)
             .add_button("查询分析", action="new_menu:db_query_analysis", icon=UIStatus.STAR)

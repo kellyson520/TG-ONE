@@ -63,7 +63,38 @@ class QueryProfiler:
         self.query_stats = defaultdict(
             lambda: {"count": 0, "total_time": 0, "avg_time": 0}
         )
+        # 读写分类计数：面板上的「读写配比」以前是个永远不存在的字段（一直显示 N/A），
+        # 现在真的在这里数出来。
+        self.read_count = 0
+        self.write_count = 0
         self.lock = threading.RLock()
+
+    _WRITE_KEYWORDS = (
+        "insert", "update", "delete", "replace", "upsert", "create", "drop",
+        "alter", "vacuum", "attach", "detach", "pragma", "begin", "commit",
+        "rollback", "savepoint", "release", "grant", "revoke", "truncate",
+    )
+
+    @classmethod
+    def classify_sql(cls, sql: str) -> str:
+        """把 SQL 归类成 read / write（按首个关键字判断，够用且不会误判 UPDATE...FROM）。"""
+        if not sql:
+            return "read"
+        head = sql.lstrip().lstrip("([").split(None, 1)
+        if not head:
+            return "read"
+        first = head[0].lower().strip(";")
+        return "write" if first in cls._WRITE_KEYWORDS else "read"
+
+    def get_rw_ratio(self) -> str:
+        """读写配比，例如 "12.40 : 1"；没有写操作时明确说"只读"。"""
+        with self.lock:
+            reads, writes = self.read_count, self.write_count
+        if reads == 0 and writes == 0:
+            return "未采集（profiler 尚无记录）"
+        if writes == 0:
+            return f"{reads} : 0（只读）"
+        return f"{reads / writes:.2f} : 1"
 
     def record_query(
         self,
@@ -82,7 +113,13 @@ class QueryProfiler:
             thread_id=threading.get_ident(),
         )
 
+        kind = self.classify_sql(sql)
+
         with self.lock:
+            if kind == "write":
+                self.write_count += 1
+            else:
+                self.read_count += 1
             self.query_history.append(metrics)
 
             # 慢查询检测
@@ -599,6 +636,10 @@ def get_performance_dashboard() -> Dict[str, Any]:
             "slow_queries": query_profiler.get_slow_queries(5),
             "top_queries": query_profiler.get_top_queries(5),
             "timeline": query_profiler.get_query_timeline(60),
+            # 真实计数，不再是面板里那个永远缺省的 rw_ratio
+            "reads": query_profiler.read_count,
+            "writes": query_profiler.write_count,
+            "rw_ratio": query_profiler.get_rw_ratio(),
         },
         "system_metrics": db_monitor.get_metrics_summary(hours=1),
         "alerts": db_monitor.get_alerts(),
