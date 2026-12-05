@@ -270,6 +270,19 @@ async def get_system_stats(
         # 获取最近活动
         recent_logs = await analytics_service.search_records(query='', limit=10)
         logs = recent_logs.get('records', [])
+
+        # 真实磁盘占用（数据库文件 + data 目录）。量不到就给 None，
+        # 前端拿到 0 也不会假装是真数据 —— 但绝不返回 'Unknown'。
+        db_size_mb = None
+        data_size_mb = None
+        try:
+            from services.storage_stats import get_storage_snapshot
+
+            snapshot = await get_storage_snapshot()
+            db_size_mb = snapshot.get('db_mb')
+            data_size_mb = snapshot.get('data_mb')
+        except Exception as _e:
+            logger.warning(f"读取存储统计失败（面板将显示 0）: {_e}")
         
         data = {
             'rules': {
@@ -288,7 +301,11 @@ async def get_system_stats(
                 **sr,
                 'active_queues': qs.get('active_queues', 0),
                 'avg_delay': qs.get('avg_delay', '0s'),
-                'error_rate': qs.get('error_rate', '0%')
+                'error_rate': qs.get('error_rate', '0%'),
+                # Dashboard 的「数据库大小」读 system.db_size_mb —— 这个键以前从来没人提供，
+                # 面板就永远显示 0.0 MB。这里给真实值（走 storage_stats 的实测快照）。
+                'db_size_mb': db_size_mb,
+                'data_size_mb': data_size_mb,
             },
             'distribution': [
                 {'name': item['name'], 'value': item['count']} for item in type_dist

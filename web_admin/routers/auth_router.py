@@ -156,6 +156,14 @@ async def _create_login_response(user, request: Request, response: Response):
         action="LOGIN", user_id=user.id, username=user.username,
         ip_address=ip, user_agent=ua, status="success"
     )
+    # users.last_login 之前全仓没有任何写入点 —— 面板「近期活动」永远显示
+    # 「从未登录」，/api/auth/me 的 last_login 永远是 null。登录成功就在这里落库。
+    try:
+        from datetime import datetime as _dt
+
+        await container.user_repo.update_user(user.id, last_login=_dt.utcnow().isoformat())
+    except Exception as _e:
+        logger.warning(f"写入 last_login 失败（不影响登录）: {_e}")
     return {
         "access_token": access_token, "refresh_token": refresh_token,
         "token_type": "bearer", "success": True, "message": "Login successful"

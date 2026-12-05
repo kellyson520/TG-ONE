@@ -234,14 +234,26 @@ async def get_system_resources(user = Depends(login_required)):
         import psutil
         cpu_percent = psutil.cpu_percent(interval=None)
         memory = psutil.virtual_memory()
+        # 这个路由和 stats_router 的 /system/resources 撞了同一个 path，谁先注册谁生效，
+        # 实际生效的是这一份 —— 而它只给 cpu/memory，前端 Header 读的是 cpu_percent/
+        # memory_percent，于是顶栏长期显示「CPU NaN% / 内存 NaN%」（Math.round(undefined)）。
+        # 两套键都给，谁读都不空。
         return ResponseSchema(success=True, data={
             'cpu': cpu_percent,
             'memory': memory.percent,
+            'cpu_percent': cpu_percent,
+            'memory_percent': memory.percent,
             'memory_used': memory.used,
-            'memory_total': memory.total
+            'memory_total': memory.total,
+            'memory_used_mb': round(memory.used / 1024 / 1024, 1),
+            'memory_total_mb': round(memory.total / 1024 / 1024, 1),
         })
     except ImportError:
-        return ResponseSchema(success=True, data={'cpu': 0, 'memory': 0}, message="psutil module not installed")
+        return ResponseSchema(
+            success=True,
+            data={'cpu': 0, 'memory': 0, 'cpu_percent': 0, 'memory_percent': 0},
+            message="psutil module not installed",
+        )
     except Exception as e:
         logger.error(f"Error getting system resources: {e}")
         return ResponseSchema(success=False, error=str(e))
