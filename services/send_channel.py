@@ -239,12 +239,43 @@ def pick_channel(
     if mode == MODE_BOT_ONLY:
         return CHANNEL_BOT
 
-    wu, wb = split_weights()
-    if wb <= 0:
+    candidates = _weighted_candidates(source_chat_id)
+    if len(candidates) <= 1:
         return CHANNEL_USER
-    if wu <= 0:
-        return CHANNEL_BOT
-    return CHANNEL_USER if _stable_bucket(rule_id, unit_key, wu + wb) < wu else CHANNEL_BOT
+    total = sum(w for _, w in candidates)
+    if total <= 0:
+        return CHANNEL_USER
+    bucket = _stable_bucket(rule_id, unit_key, total)
+    upto = 0
+    for name, weight in candidates:
+        upto += weight
+        if bucket < upto:
+            return name
+    return candidates[-1][0]
+
+
+def _weighted_candidates(source_chat_id: Optional[int]) -> list:
+    """回答「这个源可以用哪些通道、各占多少权重」。
+
+    顺序固定（user 在前，其余按名字排序）—— 保证同一个 key 在任何进程、任何重启后都
+    落进同一个桶。这也是为什么不能用 dict 迭代顺序或注册顺序。
+    """
+    wu, _ = split_weights()
+    candidates = [(CHANNEL_USER, max(0, wu))]
+    for name in sorted(send_channels.names()):
+        if name == CHANNEL_USER:
+            continue
+        channel = send_channels.get(name)
+        if channel is None or not channel.allows_source(source_chat_id):
+            continue
+        if name == CHANNEL_BOT:
+            whitelist = bot_source_whitelist()
+            if whitelist and str(source_chat_id) not in whitelist:
+                continue
+        weight = max(0, int(channel.weight))
+        if weight > 0:
+            candidates.append((name, weight))
+    return candidates
 
 
 def scope(channel: str, key: str) -> str:

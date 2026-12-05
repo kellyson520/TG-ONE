@@ -142,3 +142,46 @@ def test_client_for_user_falls_back_to_ctx_client():
     assert sc.client_for("user", ctx) == "ctx-client"
     sc.send_channels.register(sc.SendChannel(name="bot", client="bot-client", weight=1))
     assert sc.client_for("bot", ctx) == "bot-client"
+
+
+# ---------------------------------------------------------------- 多账号（N 通道）
+def test_third_channel_is_used_automatically():
+    """未来加第二个 user 账号：注册即生效，不用改 pick 逻辑。"""
+    with patch.object(sc, "_settings", return_value=_S(mode="split", weights="1:1")):
+        _register_bot(weight=1)
+        sc.send_channels.register(sc.SendChannel(name="user2", client=object(), weight=2))
+        seen = {
+            sc.pick_channel(6, ("-1001", "msg", i), source_chat_id=-1001)
+            for i in range(400)
+        }
+    assert seen == {"user", "bot", "user2"}, f"三通道都应被用到，实际 {seen}"
+
+
+def test_n_channel_distribution_follows_weights():
+    with patch.object(sc, "_settings", return_value=_S(mode="split", weights="1:0")):
+        _register_bot(weight=1)
+        sc.send_channels.register(sc.SendChannel(name="user2", client=object(), weight=3))
+        counts = {}
+        for i in range(2000):
+            ch = sc.pick_channel(6, ("-1001", "msg", i), source_chat_id=-1001)
+            counts[ch] = counts.get(ch, 0) + 1
+    total = sum(counts.values())
+    # user:1 user2:3 bot:1 → 20% / 60% / 20%
+    assert abs(counts.get("user2", 0) / total - 0.6) < 0.05, counts
+    assert abs(counts.get("user", 0) / total - 0.2) < 0.05, counts
+
+
+def test_candidate_order_is_deterministic_regardless_of_registration_order():
+    """同 key 必须落同桶：注册顺序不能影响结果。"""
+    with patch.object(sc, "_settings", return_value=_S(mode="split", weights="1:1")):
+        _register_bot(weight=2)
+        sc.send_channels.register(sc.SendChannel(name="user2", client=object(), weight=2))
+        first = [sc.pick_channel(9, ("-7", "msg", i), source_chat_id=-7) for i in range(40)]
+
+    sc.send_channels.reset()
+    with patch.object(sc, "_settings", return_value=_S(mode="split", weights="1:1")):
+        sc.send_channels.register(sc.SendChannel(name="user2", client=object(), weight=2))
+        _register_bot(weight=2)
+        second = [sc.pick_channel(9, ("-7", "msg", i), source_chat_id=-7) for i in range(40)]
+
+    assert first == second, "注册顺序影响了分流结果 —— 说明候选排序不稳定"

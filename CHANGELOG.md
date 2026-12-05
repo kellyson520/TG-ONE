@@ -9,6 +9,8 @@
 - **新增 `services/send_channel.py`**: `SendChannel` / `ChannelRegistry` / `pick_channel` /
   `scope` / `client_for` / `random_id_tag`。未来加通道只是注册一个 `SendChannel`，不动发送逻辑。
 - **决策单位是发送单元（相册整体 / 单条）**，不是 ctx —— 相册天然整组同通道，永不被拆散。
+- **通道数量不设上限**: 分流按注册表的加权轮次算（user 打头、其余按名字排序保证确定性），
+  未来接第二个 user 账号只需 `send_channels.register(SendChannel(name="user2", ...))`，pick 逻辑不用改。
 - **稳定哈希而非轮转**: 轮转在重试重入时推进计数器换账号，而 Telegram 的 random_id 去重
   **按账号隔离**，跨账号拦不住 → 同一条消息落两份。稳定哈希对 (rule, 单元) 恒等，重试不迁移。
 - **粘性**: 通道决策写进 `ctx.metadata['send_channel']` 后不再改变，重试 / 重排队 / 重启都走同一条。
