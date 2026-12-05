@@ -619,6 +619,16 @@ class MenuController:
         """历史任务生命周期控制菜单"""
         await self.container.media_controller.show_task_actions(event)
 
+    async def show_history_task_list(self, event, page: int = 1):
+        """历史任务列表（分页）。
+
+        实现放在 MediaController（它才拿得到 task_repo 与 UI 渲染器），这里只做转发 ——
+        与 show_history_task_selector / show_history_task_actions 同一套路。
+        线上事故：strategies/history.py 直接调了本类上不存在的这个方法，
+        用户点「历史任务列表」就 AttributeError。
+        """
+        await self.container.media_controller.show_history_task_list(event, page=page)
+
     async def show_history_time_range(self, event):
         """任务时间跨度切片设置"""
         await self.container.media_controller.show_time_range(event)

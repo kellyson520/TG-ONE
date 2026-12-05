@@ -61,7 +61,8 @@ async def test_flood_wait_attribute_parsing(mock_client):
     # 验证状态是否已更新
     assert target_key in _flood_wait_until
     # 允许一定的执行时间误差，截止时间应在未来 9-11秒 之间 (考虑 jitter)
-    remaining = _flood_wait_until[target_key] - time.time()
+    # 限流记账已统一为单调时钟（墙钟会跳变），断言必须跟着用 monotonic
+    remaining = _flood_wait_until[target_key] - time.monotonic()
     assert 8.0 < remaining < 13.0  # 10s * (0.8~1.2) jitter
 
 @pytest.mark.asyncio
@@ -84,7 +85,8 @@ async def test_flood_wait_string_parsing(mock_client):
         
     # 验证是否成功解析出 42 秒
     assert target_key in _flood_wait_until
-    remaining = _flood_wait_until[target_key] - time.time()
+    # 限流记账已统一为单调时钟（墙钟会跳变），断言必须跟着用 monotonic
+    remaining = _flood_wait_until[target_key] - time.monotonic()
     # 42 * 0.8 = 33.6, 42 * 1.2 = 50.4
     assert 33.0 < remaining < 51.0
 
@@ -95,7 +97,7 @@ async def test_blocking_behavior(mock_client):
     target_key = str(target_chat_id)
     
     # 手动设置一个未来的冷却时间 (5秒后)
-    future_time = time.time() + 2.0
+    future_time = time.monotonic() + 2.0
     _flood_wait_until[target_key] = future_time
     
     mock_client.forward_messages.return_value = "success"
