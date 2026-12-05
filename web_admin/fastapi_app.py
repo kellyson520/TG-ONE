@@ -32,6 +32,7 @@ logger = logging.getLogger(__name__)
 # 导入内部模块
 from core.config import settings
 from models.models import get_db_health
+from web_admin.core.health import resolve_telegram_status
 from services.system_service import system_service
 from web_admin.routers.auth_router import router as auth_router
 from web_admin.routers.rules.rule_crud_router import router as rule_crud_router
@@ -263,8 +264,7 @@ async def healthz():
     telegram_status = "unknown"
     try:
         from core.container import container
-        if container.bot_client:
-             telegram_status = "connected" if await container.bot_client.is_connected() else "disconnected"
+        telegram_status = await resolve_telegram_status(container.bot_client)
     except Exception as e:
         logger.warning(f'已忽略预期内的异常: {e}' if 'e' in locals() else '已忽略静默异常')
 

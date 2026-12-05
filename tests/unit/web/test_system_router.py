@@ -275,6 +275,56 @@ class TestRouteOrder:
             assert source.index(marker) < spa_pos, f"{marker} 注册在 SPA 兜底之后，永远匹配不到"
 
 
+class TestTelegramStatusResolution:
+    """健康检查里的 telegram_status 一直是 unknown —— `await bool` 崩了被吞掉。"""
+
+    @staticmethod
+    def _fn():
+        # 直接从轻量模块导入：不碰 web_admin.fastapi_app（构建整个 app，
+        # 且在 CI 上可能被别的用例 mock 进 sys.modules，拿到的会是 MagicMock）
+        from web_admin.core.health import resolve_telegram_status
+        return resolve_telegram_status
+
+    @pytest.mark.asyncio
+    async def test_sync_is_connected_is_supported(self):
+        """Telethon 的 is_connected() 是普通方法返回 bool —— await 它会抛 TypeError"""
+        fn = self._fn()
+        assert fn is not None, "resolve_telegram_status 不存在"
+
+        class SyncClient:
+            def is_connected(self):
+                return True
+
+        assert await fn(SyncClient()) == "connected"
+
+        class SyncOff:
+            def is_connected(self):
+                return False
+
+        assert await fn(SyncOff()) == "disconnected"
+
+    @pytest.mark.asyncio
+    async def test_async_is_connected_is_also_supported(self):
+        fn = self._fn()
+
+        class AsyncClient:
+            async def is_connected(self):
+                return True
+
+        assert await fn(AsyncClient()) == "connected"
+
+    @pytest.mark.asyncio
+    async def test_none_and_errors_are_unknown(self):
+        fn = self._fn()
+        assert await fn(None) == "unknown"
+
+        class Boom:
+            def is_connected(self):
+                raise RuntimeError("boom")
+
+        assert await fn(Boom()) == "unknown"
+
+
 class TestUnknownSpaPath:
     """前端没有兜底路由 —— 未知路径会渲染成空白页。
 
