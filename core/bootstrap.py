@@ -400,6 +400,23 @@ class Bootstrap:
             sleep_manager.start_monitor(),
             name="sleep_manager_monitor"
         )
+
+        # 启动数据库监控（性能监控面板的唯一真实数据源）
+        # 之前 start_database_monitoring() 全仓没有任何调用点 —— 于是
+        # db_monitor.metrics_history 永远是空的，面板只能显示 0 / 暂无数据。
+        # 这就是「黑箱」的来源：不是渲染错了，是根本没人采样。
+        try:
+            from repositories.db_monitor import start_database_monitoring
+
+            # 本方法是同步的（_start_auxiliary_services），和其它后台服务一样走
+            # exception_handler.create_task，异常不会把引导流程带崩。
+            exception_handler.create_task(
+                start_database_monitoring(),
+                name="database_monitoring"
+            )
+            logger.info("数据库监控已启动（采样间隔 60s）")
+        except Exception as e:
+            logger.error(f"启动数据库监控失败: {e}", exc_info=True)
         
         # [Integration] 绑定休眠策略与墓碑机制
         # 当进入休眠时 -> 冻结状态释放内存
@@ -457,6 +474,12 @@ class Bootstrap:
                 guard_service.stop_guards()
             update_service.stop()
             sleep_manager.stop()
+            try:
+                from repositories.db_monitor import stop_database_monitoring
+
+                await stop_database_monitoring()
+            except Exception as e:
+                logger.warning(f"停止数据库监控失败: {e}")
             await task_status_sink.stop()
             await asyncio.sleep(0.1)
             

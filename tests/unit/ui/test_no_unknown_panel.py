@@ -205,8 +205,47 @@ def test_metric_helper_formats_real_value():
     assert AdminRenderer._m({"n": 5}, "n") == "5"
 
 
-def test_metric_helper_reports_garbage():
-    assert "读取失败" in AdminRenderer._m({"x": "abc"}, "x")
+def test_metric_helper_reports_garbage_when_numeric_expected():
+    """要数字时给了垃圾才报读取失败；纯文本字段应当原样返回。"""
+    assert "读取失败" in AdminRenderer._m({"x": "abc"}, "x", unit="%")
+
+
+def test_metric_helper_passes_text_through():
+    """线上 bug：最热门类型显示成「读取失败: 'text'」—— 因为把字符串当数字强转了。"""
+    assert AdminRenderer._m({"type": "text"}, "type", source_name="top_type") == "text"
+
+
+def test_top_type_renders_text_not_error():
+    view = AdminRenderer().render_analytics_hub(
+        {"overview": {"trend": {"text": "稳步增长", "percentage": 43.5}},
+         "top_type": {"type": "text", "count": 466, "percentage": 29.7}}
+    )
+    assert "最热门类型: text (466次)" in view.text
+    assert "读取失败" not in view.text
+
+
+def test_performance_panel_reports_no_samples_instead_of_zero():
+    view = AdminRenderer().render_db_performance_monitor(
+        {"dashboard": {"query_metrics": {}, "system_metrics": {"sample_count": 0}}}
+    )
+    assert "尚无样本" in view.text
+    assert "0.0%" not in view.text
+
+
+def test_performance_panel_shows_live_resources():
+    view = AdminRenderer().render_db_performance_monitor(
+        {"dashboard": {
+            "query_metrics": {"slow_queries": [], "reads": 3, "writes": 1, "rw_ratio": "3.00 : 1"},
+            "system_metrics": {"sample_count": 12, "cpu_usage": {"avg": 20.0},
+                               "memory_usage": {"avg": 60.0}, "connection_count": {"avg": 2},
+                               "database_size": {"current": 1048576}},
+            "live_resources": {"cpu_percent": 24.1, "memory_percent": 69.4, "uptime_hours": 3.2},
+        }}
+    )
+    assert "进程 CPU: 24.1%" in view.text
+    assert "监控采样: 12 个/1h" in view.text
+    assert "数据库体积: 1.0 MB" in view.text
+    assert "暂无数据" not in view.text
 
 
 def test_analysis_panel_does_not_fake_zero():

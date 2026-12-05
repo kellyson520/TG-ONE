@@ -133,9 +133,22 @@ class QueryProfiler:
             stats["total_time"] += duration
             stats["avg_time"] = stats["total_time"] / stats["count"]
 
+    # 标准化结果缓存：这条路径挂在 SQLAlchemy 的 after_cursor_execute 上，
+    # **每一条 SQL 都会走**，而原来的实现每次都在函数里 import re 再跑两条正则。
+    # 同一个调用点发出的 SQL 字符串几乎完全一样，直接按原文缓存。
+    _NORMALIZE_CACHE_MAX = 512
+
     def _normalize_sql(self, sql: str) -> str:
-        """标准化SQL语句"""
-        # 简单的SQL标准化：移除参数值，保留结构
+        """标准化SQL语句（带缓存：同一条 SQL 原文只算一次）"""
+        cached = _NORMALIZE_CACHE.get(sql)
+        if cached is not None:
+            return cached
+        result = self._normalize_sql_uncached(sql)
+        if len(_NORMALIZE_CACHE) < self._NORMALIZE_CACHE_MAX:
+            _NORMALIZE_CACHE[sql] = result
+        return result
+
+    def _normalize_sql_uncached(self, sql: str) -> str:
         import re
 
         # 移除注释
@@ -556,6 +569,9 @@ class PerformanceAnalyzer:
 
         return report
 
+
+# _normalize_sql 的原文→标准化缓存（挂在每条 SQL 的必经路径上，必须便宜）
+_NORMALIZE_CACHE: Dict[str, str] = {}
 
 # 全局实例
 query_profiler = QueryProfiler()

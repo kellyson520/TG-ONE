@@ -29,6 +29,9 @@ class AdminRenderer(BaseRenderer):
         value = (source or {}).get(key)
         if value is None:
             return f"未采集（{source_name}.{key} 缺失）"
+        # 文本字段（比如 top_type['type'] = 'text'）直接返回；只有要单位/小数位时才当数字
+        if digits is None and not unit:
+            return str(value)
         try:
             num = float(value)
         except (TypeError, ValueError):
@@ -67,13 +70,24 @@ class AdminRenderer(BaseRenderer):
         metrics = dashboard.get('system_metrics', {}) or {}
         query_metrics = dashboard.get('query_metrics', {}) or {}
 
+        live = dashboard.get('live_resources') or {}
+        sample_count = metrics.get('sample_count')
+        monitor_error = dashboard.get('monitor_error')
+
         def _metric(key: str, unit: str = "%") -> str:
-            """量不出来就说明为什么，绝不给一个看起来像真数据的 0 或 Unknown。"""
+            """量不出来就说明为什么，绝不给一个看起来像真数据的 0 或 Unknown。
+
+            关键：**没有样本时 avg 恒为 0**，那是「没测」不是「测到 0」。
+            没样本一律报未采集，附带样本数和监控状态，方便一眼看出是不是没跑起来。
+            """
             bucket = metrics.get(key) or {}
             value = bucket.get('avg')
-            if value is None:
-                samples = bucket.get('samples') or bucket.get('count') or 0
-                return f"未采集（样本 {samples}）" if samples == 0 else "未采集（无 avg）"
+            if sample_count == 0 or (value is None):
+                if monitor_error:
+                    return f"未采集（监控异常: {monitor_error}）"
+                if not sample_count:
+                    return "未采集（监控尚无样本，60s 一次）"
+                return f"未采集（{key} 无 avg）"
             try:
                 return f"{float(value):.1f}{unit}"
             except (TypeError, ValueError):
@@ -82,6 +96,27 @@ class AdminRenderer(BaseRenderer):
         cpu = _metric('cpu_usage')
         mem = _metric('memory_usage')
         conn = _metric('connection_count', unit="")
+
+        # 「实时资源占用」以前传的是空列表 → 面板渲染成「（暂无数据）」，纯黑箱。
+        live_lines = []
+        if live.get('cpu_percent') is not None:
+            live_lines.append(f"进程 CPU: {self._m(live, 'cpu_percent', unit='%', digits=1, source_name='live_resources')}")
+        if live.get('memory_percent') is not None:
+            live_lines.append(f"进程内存: {self._m(live, 'memory_percent', unit='%', digits=1, source_name='live_resources')}")
+        if live.get('uptime_hours') is not None:
+            live_lines.append(f"运行时长: {self._m(live, 'uptime_hours', unit=' h', digits=1, source_name='live_resources')}")
+        if sample_count:
+            live_lines.append(f"监控采样: {sample_count} 个/1h（间隔 60s）")
+        else:
+            live_lines.append(
+                "监控采样: 尚无样本"
+                + (f"（{monitor_error}）" if monitor_error else "（db_monitor 启动后 60s 内出第一个点）")
+            )
+        db_size = (metrics.get('database_size') or {})
+        if db_size.get('current'):
+            live_lines.append(f"数据库体积: {float(db_size['current']) / 1024 / 1024:.1f} MB")
+        if not live_lines:
+            live_lines.append("未采集（dashboard 为空）")
         # 原来读的是 data['rw_ratio']，而控制器传的是 {'dashboard': ...} —— 顶层永远没有这个键，
         # 面板就一直是「读写配比: N/A」。现在从 query_metrics 里取真实计数。
         rw_ratio = query_metrics.get('rw_ratio')
@@ -97,7 +132,7 @@ class AdminRenderer(BaseRenderer):
         return (self.new_builder()
             .set_title("数据库性能监控", icon=UIStatus.SEARCH)
             .add_breadcrumb(["首页", "系统", "性能监控"])
-            .add_section("实时资源占用", [], icon="📊")
+            .add_section("实时资源占用", live_lines, icon="📊")
             .add_status_grid({
                 "CPU 负载": cpu,
                 "内存占用": mem,

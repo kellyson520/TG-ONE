@@ -88,24 +88,35 @@ class AdminController(BaseController):
             return self.handle_exception(e)
 
     async def show_performance_monitor(self, event):
-        """显示数据库性能监控"""
+        """显示数据库性能监控（数据全部来自真实采样，不再有硬编码的 0）"""
         try:
-            dashboard_data = {
-                'query_metrics': {'slow_queries': [], 'top_queries': []},
-                'system_metrics': {
-                    'cpu_usage': {'avg': 0},
-                    'memory_usage': {'avg': 0},
-                    'database_size': {'current': 0},
-                    'connection_count': {'avg': 0, 'max': 0}
+            # 之前这里是手搓的假 dashboard：slow_queries 恒为 []、connection_count 恒为 0，
+            # 面板于是永远显示「慢查询 0 条 / 连接数 0.0」——看着像数据，其实一个都没采样。
+            # 真正的数据源是 repositories.db_monitor.get_performance_dashboard()。
+            from repositories.db_monitor import get_performance_dashboard
+
+            try:
+                dashboard_data = get_performance_dashboard()
+            except Exception as e:
+                logger.error(f"读取数据库监控数据失败: {e}", exc_info=True)
+                dashboard_data = {
+                    'query_metrics': {},
+                    'system_metrics': {},
+                    'monitor_error': f"{type(e).__name__}: {e}",
                 }
-            }
+
+            # 实时 CPU/内存用进程级数据覆盖监控采样（监控 60s 一次，太粗）
             try:
                 metrics = await analytics_service.get_performance_metrics()
-                sys_res = metrics.get('system_resources', {})
-                dashboard_data['system_metrics']['cpu_usage']['avg'] = sys_res.get('cpu_percent', 0)
-                dashboard_data['system_metrics']['memory_usage']['avg'] = sys_res.get('memory_percent', 0)
+                sys_res = metrics.get('system_resources', {}) or {}
+                if sys_res.get('cpu_percent') is not None:
+                    dashboard_data.setdefault('live_resources', {})['cpu_percent'] = sys_res['cpu_percent']
+                if sys_res.get('memory_percent') is not None:
+                    dashboard_data.setdefault('live_resources', {})['memory_percent'] = sys_res['memory_percent']
+                dashboard_data.setdefault('live_resources', {})['uptime_hours'] = sys_res.get('uptime_hours')
             except Exception as e:
                 logger.warning(f"获取性能数据失败: {e}")
+                dashboard_data.setdefault('live_resources', {})['error'] = f"{type(e).__name__}: {e}"
 
             view_result = self.container.ui.admin.render_db_performance_monitor({'dashboard': dashboard_data})
             from handlers.button.new_menu_system import new_menu_system
