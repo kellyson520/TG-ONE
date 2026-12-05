@@ -10,12 +10,126 @@ from pathlib import Path
 import base64
 from enum import Enum
 import os
+import threading
+import uuid
 from unittest.mock import Mock
 
 from core.config import settings
 from core.logging import get_logger
 
 logger = get_logger(__name__)
+
+# ---------------------------------------------------------------------------
+# 统计文件的并发安全写入
+#
+# 线上事故（2026-12-05）：
+#   更新统计失败: [Errno 2] No such file or directory:
+#     '.../2026-12_stats.json.tmp' -> '.../2026-12_stats.json'
+#
+# 根因：临时文件名是**固定的** `stats_file.with_suffix('.json.tmp')`。
+# 两个转发同时落地时，两个线程写同一个 tmp，先完成的 os.replace 把 tmp 移走，
+# 后一个的 os.replace 就找不到源文件。更糟的是两线程可能**交错写同一个 tmp**，
+# 产出的 JSON 直接损坏。
+#
+# 除此之外还有个更隐蔽的问题：读-改-写没有串行化 —— 两个并发的 +1 都基于同一份
+# 旧数据，后写覆盖前写，统计永久少算（lost update）。
+#
+# 所以这里做三件事：唯一 tmp 名 + fsync + 每文件一把线程锁，把整个读改写包在锁内。
+# ---------------------------------------------------------------------------
+_STATS_LOCKS: Dict[str, "threading.Lock"] = {}
+_STATS_LOCKS_GUARD = threading.Lock()
+
+
+def _stats_lock_for(path: Path) -> "threading.Lock":
+    """每个统计文件一把锁（跨线程共享；写操作跑在 executor 线程里）。"""
+    key = str(path)
+    with _STATS_LOCKS_GUARD:
+        lock = _STATS_LOCKS.get(key)
+        if lock is None:
+            lock = _STATS_LOCKS[key] = threading.Lock()
+        return lock
+
+
+def _atomic_write_json(path: Path, payload: Any) -> None:
+    """写 JSON 时先写唯一临时文件、fsync、再原子替换。"""
+    tmp = path.with_name(
+        "%s.%d.%d.%s.tmp" % (path.name, os.getpid(), threading.get_ident(), uuid.uuid4().hex[:8])
+    )
+    try:
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(payload, f, ensure_ascii=False, indent=2)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, path)
+    finally:
+        # 任何失败都不要留下垃圾 tmp（成功时 os.replace 已经移走）
+        if tmp.exists():
+            try:
+                tmp.unlink()
+            except OSError:
+                pass
+
+
+def _new_day_stats() -> Dict[str, Any]:
+    return {
+        "total_forwards": 0,
+        "types": {},
+        "rules": {},
+        "chats": {},
+        "users": {},
+        "total_size_bytes": 0,
+        "total_duration_seconds": 0,
+    }
+
+
+def _apply_forward_to_stats(stats: Dict[str, Any], record: Dict[str, Any], date_key: str) -> None:
+    """把一条转发记录累加进统计（纯函数，便于单测）。"""
+    if date_key not in stats:
+        stats[date_key] = _new_day_stats()
+    day_stats = stats[date_key]
+    day_stats.setdefault("types", {})
+    day_stats.setdefault("rules", {})
+    day_stats.setdefault("chats", {})
+    day_stats.setdefault("users", {})
+    day_stats.setdefault("total_size_bytes", 0)
+    day_stats.setdefault("total_duration_seconds", 0)
+
+    day_stats["total_forwards"] += 1
+
+    msg_type = record["message_info"]["type"]
+    day_stats["types"][msg_type] = day_stats["types"].get(msg_type, 0) + 1
+
+    rule_id = record["forward_info"].get("rule_id")
+    if rule_id:
+        day_stats["rules"][str(rule_id)] = day_stats["rules"].get(str(rule_id), 0) + 1
+
+    target_chat = str(record["chat_info"]["target_chat_id"])
+    day_stats["chats"][target_chat] = day_stats["chats"].get(target_chat, 0) + 1
+
+    user_id = record["message_info"]["sender_info"].get("user_id")
+    if user_id:
+        day_stats["users"][str(user_id)] = day_stats["users"].get(str(user_id), 0) + 1
+
+    day_stats["total_size_bytes"] += record["message_info"].get("size_bytes", 0) or 0
+    day_stats["total_duration_seconds"] += record["message_info"].get("duration_seconds", 0) or 0
+
+
+def _update_stats_file(stats_file: Path, record: Dict[str, Any], date_key: str) -> None:
+    """在锁内完成「读 → 改 → 原子写」，杜绝 lost update。"""
+    stats_file.parent.mkdir(parents=True, exist_ok=True)
+    with _stats_lock_for(stats_file):
+        stats: Dict[str, Any] = {}
+        if stats_file.exists():
+            try:
+                with open(stats_file, "r", encoding="utf-8") as f:
+                    loaded = json.load(f)
+                    if isinstance(loaded, dict):
+                        stats = loaded
+            except Exception as e:
+                logger.debug(f"Failed to read stats file: {e}")
+                stats = {}
+        _apply_forward_to_stats(stats, record, date_key)
+        _atomic_write_json(stats_file, stats)
 
 class ForwardRecorder:
     """转发记录器"""
@@ -462,73 +576,18 @@ class ForwardRecorder:
             logger.error(f"写入文件失败 {file_path}: {e}")
     
     async def _update_statistics(self, record: Dict[str, Any], timestamp: datetime) -> None:
-        """更新统计信息"""
+        """更新统计信息。
+
+        读-改-写整体下沉到线程池并加每文件锁：并发转发时既不会丢更新（lost update），
+        也不会因为共享 tmp 名互相踩（线上 FileNotFoundError: ...tmp -> ...json）。
+        """
         try:
             stats_file = self.dirs['summary'] / f"{timestamp.strftime('%Y-%m')}_stats.json"
-            
-            # 读取现有统计
-            stats = {}
-            if stats_file.exists():
-                try:
-                    with open(stats_file, 'r', encoding='utf-8') as f:
-                        stats = json.load(f)
-                except Exception as e:
-                    logger.debug(f"Failed to read stats file: {e}")
-                    stats = {}
-            
-            # 更新统计
             date_key = timestamp.strftime('%Y-%m-%d')
-            if date_key not in stats:
-                stats[date_key] = {
-                    'total_forwards': 0,
-                    'types': {},
-                    'rules': {},
-                    'chats': {},
-                    'users': {},
-                    'total_size_bytes': 0,
-                    'total_duration_seconds': 0,
-                }
-            
-            day_stats = stats[date_key]
-            day_stats['total_forwards'] += 1
-            
-            # 按类型统计
-            msg_type = record['message_info']['type']
-            day_stats['types'][msg_type] = day_stats['types'].get(msg_type, 0) + 1
-            
-            # 按规则统计
-            rule_id = record['forward_info'].get('rule_id')
-            if rule_id:
-                day_stats['rules'][str(rule_id)] = day_stats['rules'].get(str(rule_id), 0) + 1
-            
-            # 按聊天统计
-            target_chat = str(record['chat_info']['target_chat_id'])
-            day_stats['chats'][target_chat] = day_stats['chats'].get(target_chat, 0) + 1
-            
-            # 按用户统计
-            user_id = record['message_info']['sender_info'].get('user_id')
-            if user_id:
-                day_stats['users'][str(user_id)] = day_stats['users'].get(str(user_id), 0) + 1
-            
-            # 大小和时长统计
-            day_stats['total_size_bytes'] += record['message_info'].get('size_bytes', 0)
-            day_stats['total_duration_seconds'] += record['message_info'].get('duration_seconds', 0)
-            
-            # 保存统计
-            def write_stats() -> None:
-                # 原子写入以避免并发/崩溃导致的部分写入
-                stats_file.parent.mkdir(parents=True, exist_ok=True)
-                tmp_path = stats_file.with_suffix('.json.tmp')
-                with open(tmp_path, 'w', encoding='utf-8') as f:
-                    json.dump(stats, f, ensure_ascii=False, indent=2)
-                os.replace(tmp_path, stats_file)
-            
-            loop = asyncio.get_running_loop()
-            await loop.run_in_executor(None, write_stats)
-            
+            await asyncio.to_thread(_update_stats_file, stats_file, record, date_key)
         except Exception as e:
             logger.error(f"更新统计失败: {e}", exc_info=True)
-    
+
     async def get_daily_summary(self, date: Optional[str] = None) -> Dict[str, Any]:
         """获取日期统计摘要"""
         if not date:
