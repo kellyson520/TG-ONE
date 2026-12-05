@@ -112,3 +112,33 @@ async def test_login_updates_last_login(monkeypatch):
     assert result["success"] is True
     assert calls["user_id"] == 1
     assert "last_login" in calls["kwargs"] and calls["kwargs"]["last_login"]
+
+
+@pytest.mark.asyncio
+async def test_user_list_includes_last_login(monkeypatch):
+    """用户管理表格的「近期活动」列读 last_login —— 列表接口不能漏字段。"""
+    from datetime import datetime
+
+    from web_admin.routers import user_router
+
+    class DTO:
+        id = 1
+        username = "kellyson"
+        is_admin = True
+        is_active = True
+        created_at = datetime(2026, 2, 2, 12, 3, 37)
+        last_login = datetime(2026, 12, 5, 2, 2, 27)
+
+    class Repo:
+        async def get_all_users(self):
+            return [DTO()]
+
+    class FakeContainer:
+        user_repo = Repo()
+
+    monkeypatch.setattr(user_router, "container", FakeContainer())
+
+    resp = await user_router.list_users(user=object())
+    assert resp.success is True
+    row = resp.data[0]
+    assert row["last_login"] == "2026-12-05T02:02:27", f"实际: {row}"

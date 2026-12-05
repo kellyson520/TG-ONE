@@ -42,7 +42,10 @@ async def list_users(user = Depends(admin_required)):
                 'username': u.username,
                 'is_admin': u.is_admin,
                 'is_active': getattr(u, 'is_active', True),
-                'created_at': u.created_at.isoformat() if hasattr(u.created_at, 'isoformat') else u.created_at
+                'created_at': u.created_at.isoformat() if hasattr(u.created_at, 'isoformat') else u.created_at,
+                # 用户管理表格的「近期活动」列读 last_login；这里漏掉它，即使
+                # users.last_login 已经写进库，前端也只能显示「从未登录」。
+                'last_login': (u.last_login.isoformat() if hasattr(u.last_login, 'isoformat') else u.last_login),
             })
         return ResponseSchema(success=True, data=user_list)
     except Exception as e:
