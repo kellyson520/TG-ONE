@@ -55,21 +55,34 @@ class DialogHelper:
                     logger.warning(f"对话获取超时 ({timeout}秒)")
                     break
 
-                # 使用异步超时包装 (Python 3.11+)
-                async with asyncio.timeout(timeout):  # type: ignore[attr-defined]
-                    dialog_count = 0
-                    async for dialog in self.client.iter_dialogs(
-                        limit=limit,
-                        offset_date=offset_date,
-                        offset_id=offset_id,
-                        offset_peer=offset_peer,
-                    ):
-                        yield dialog
-                        dialog_count += 1
+                # [FIX] 原来这里用 `async with asyncio.timeout(timeout)` 包住带 yield 的循环。
+                # 这是 async generator 的经典陷阱：消费者一旦在 yield 处 break，生成器就
+                # 挂起在 yield 上，而 Timeout 的 TimerHandle 仍然是 armed 状态；到点后
+                # _on_timeout 去 cancel 一个早已不在等它的任务，最终炸成
+                #
+                #   RecursionError: maximum recursion depth exceeded
+                #     uvloop/cbhandles.pyx  TimerHandle._run
+                #     asyncio/timeouts.py:123 in _on_timeout -> self._task.cancel()
+                #     asyncio/tasks.py:721 in cancel -> child.cancel(msg=msg)  ×990
+                #
+                # 线上实测：成对出现、几分钟一次，日志里只有句柄 repr，查不到源头。
+                # 改成**每迭代检查 deadline**（不依赖定时器句柄），超时就抛 TimeoutError，
+                # 走下面已有的重试分支。
+                dialog_count = 0
+                async for dialog in self.client.iter_dialogs(
+                    limit=limit,
+                    offset_date=offset_date,
+                    offset_id=offset_id,
+                    offset_peer=offset_peer,
+                ):
+                    if time.time() - start_time > timeout:
+                        raise asyncio.TimeoutError()
+                    yield dialog
+                    dialog_count += 1
 
-                        # 如果指定了限制且达到限制，退出
-                        if limit and dialog_count >= limit:
-                            break
+                    # 如果指定了限制且达到限制，退出
+                    if limit and dialog_count >= limit:
+                        break
 
                 # 成功完成，退出重试循环
                 logger.debug(f"成功获取 {dialog_count} 个对话")
