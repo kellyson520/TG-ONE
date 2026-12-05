@@ -17,6 +17,65 @@ from filters.delay_filter import RescheduleTaskException
 
 logger = get_logger(__name__)
 
+class _SourceUnreachableTracker:
+    """识别「这个会话根本取不到源消息」，并进入冷却，不再浪费 API 调用。
+
+    线上形态：某些会话账号已退出/被限制（Telethon 侧就是 ChannelPrivateError，
+    或者 get_messages 全 None），但监听器仍会收到事件 → 每条消息建任务 →
+    worker 逐条 get_messages → 全部永久失败。一小时内出现过 240 条同类告警、
+    917 个 failed 任务。这里做两件事：
+
+    1. 连续 miss 达到阈值（默认 5 次）→ 判定「源不可达」，冷却 15 分钟；
+    2. 冷却期内**不再调 Telegram**，任务立刻以明确原因失败，并只报一条 ERROR
+       （带次数与提示），把「反复尝试」变成「一次说清」。
+    """
+
+    def __init__(self, threshold: int = 5, window: float = 600.0, cooldown: float = 900.0):
+        self.threshold = threshold
+        self.window = window
+        self.cooldown = cooldown
+        self._hits: dict = {}        # chat_id -> [timestamps]
+        self._cooldown_until: dict = {}
+        self._pending_fail: dict = {}
+
+    def _prune(self, chat_id, now):
+        hits = [t for t in self._hits.get(chat_id, []) if now - t <= self.window]
+        if hits:
+            self._hits[chat_id] = hits
+        else:
+            self._hits.pop(chat_id, None)
+        return hits
+
+    def in_cooldown(self, chat_id) -> bool:
+        until = self._cooldown_until.get(chat_id, 0.0)
+        if until and time.time() < until:
+            return True
+        if until:
+            self._cooldown_until.pop(chat_id, None)
+        return False
+
+    def record_miss(self, chat_id) -> tuple:
+        """记一次 miss。返回 (是否刚进入冷却, 窗口内次数)。"""
+        now = time.time()
+        hits = self._prune(chat_id, now)
+        hits.append(now)
+        self._hits[chat_id] = hits
+        if len(hits) >= self.threshold and not self.in_cooldown(chat_id):
+            self._cooldown_until[chat_id] = now + self.cooldown
+            self._pending_fail[chat_id] = len(hits)
+            return True, len(hits)
+        return False, len(hits)
+
+    def record_success(self, chat_id) -> None:
+        """取到消息就清账：之前偶发的 miss 不算数。"""
+        self._hits.pop(chat_id, None)
+        self._cooldown_until.pop(chat_id, None)
+        self._pending_fail.pop(chat_id, None)
+
+
+_source_unreachable = _SourceUnreachableTracker()
+
+
 class _ChatLogLimiter:
     """按 chat 聚合重复告警。
 
@@ -488,6 +547,12 @@ class WorkerService:
                 await self.repo.fail(t.id, f"Invalid Task JSON (Group): {ex}")
 
         all_related_tasks = [task] + valid_group_tasks
+        # 已知取不到消息的会话：冷却期内直接失败，不再打 Telegram API。
+        if _source_unreachable.in_cooldown(chat_id):
+            await self._fail_group(
+                all_related_tasks, "Source unreachable (cooldown: 会话不可访问)"
+            )
+            return ([], [])
 
         messages = await get_messages_queued(self.client, chat_id, ids=all_message_ids)
 
@@ -511,6 +576,13 @@ class WorkerService:
             valid_messages = [messages]
 
         if not valid_messages:
+            _entered, _misses = _source_unreachable.record_miss(chat_id)
+            if _entered:
+                logger.error(
+                    "[Fetch] chat=%s 连续 %d 次取不到源消息，判定「会话不可访问」，"
+                    "冷却 15 分钟内不再请求 Telegram（请检查账号是否已退出/被限制该会话）",
+                    chat_id, _misses,
+                )
             _should, _suppressed = _source_miss_limiter.should_log(chat_id)
             if _should:
                 _extra = f"（近 5 分钟同类告警另有 {_suppressed} 次）" if _suppressed else ""
@@ -522,6 +594,7 @@ class WorkerService:
             await self._fail_group(all_related_tasks, "Source message not found")
             return ([], [])
 
+        _source_unreachable.record_success(chat_id)
         return (all_related_tasks, valid_messages)
 
     # ------------------------------------------------------------------

@@ -98,3 +98,53 @@ class TestForwardManagementRuleQuery:
 
         handler = fm.ForwardManager()
         assert await handler.get_channel_rules() == []
+
+
+class TestSourceUnreachableCooldown:
+    """「会话不可访问」要一次说清并停止重试，而不是每条消息失败一次。"""
+
+    def test_cooldown_after_threshold(self):
+        from services.worker_service import _SourceUnreachableTracker
+
+        t = _SourceUnreachableTracker(threshold=3, window=600, cooldown=900)
+        chat = -1001431595717
+        assert t.in_cooldown(chat) is False
+        assert t.record_miss(chat)[0] is False
+        assert t.record_miss(chat)[0] is False
+        entered, misses = t.record_miss(chat)
+        assert entered is True and misses == 3
+        assert t.in_cooldown(chat) is True, "达到阈值后必须进冷却"
+
+    def test_success_clears_history(self):
+        from services.worker_service import _SourceUnreachableTracker
+
+        t = _SourceUnreachableTracker(threshold=2, window=600, cooldown=900)
+        chat = 123
+        t.record_miss(chat)
+        t.record_success(chat)
+        entered, misses = t.record_miss(chat)
+        assert entered is False and misses == 1, "成功一次就该清账，偶发 miss 不该累计"
+
+    def test_window_expiry_drops_old_misses(self):
+        import time as _t
+
+        from services.worker_service import _SourceUnreachableTracker
+
+        t = _SourceUnreachableTracker(threshold=2, window=10, cooldown=900)
+        chat = 456
+        t.record_miss(chat)
+        t._hits[chat] = [_t.time() - 11]  # 把这条挪到窗口外
+        entered, misses = t.record_miss(chat)
+        assert entered is False and misses == 1
+
+    def test_cooldown_expires(self):
+        import time as _t
+
+        from services.worker_service import _SourceUnreachableTracker
+
+        t = _SourceUnreachableTracker(threshold=1, window=600, cooldown=900)
+        chat = 789
+        t.record_miss(chat)
+        assert t.in_cooldown(chat) is True
+        t._cooldown_until[chat] = _t.time() - 1
+        assert t.in_cooldown(chat) is False
