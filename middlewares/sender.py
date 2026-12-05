@@ -2,6 +2,12 @@ from core.pipeline import Middleware
 from core.exceptions import PermanentError, TransientError
 from services.queue_service import FloodWaitException, forward_messages_queued
 from services.smart_buffer import smart_buffer
+from services.send_channel import (
+    CHANNEL_USER,
+    client_for,
+    pick_channel,
+    send_channels,
+)
 import json
 import logging
 import asyncio
@@ -186,6 +192,7 @@ class SenderMiddleware(Middleware):
                 return
 
             units, runs = self._plan_units(all_ctxs, rule)
+            self._assign_channels(rule, units)
             logger.debug(
                 f"📦 [发送器] 批次编排: rule={rule.id} target={target_id} "
                 f"ctx={len(all_ctxs)} 单元={len(units)} run={len(runs)}"
@@ -196,7 +203,10 @@ class SenderMiddleware(Middleware):
                     for unit in run['units']:
                         await self._send_copy_unit(rule, target_id, unit)
                 else:
-                    await self._send_forward_run(rule, target_id, run)
+                    # 未开多通道时 _split_run_by_channel 只返回一个 (user, run)，
+                    # 与旧行为字面等价；开了才会按单元所属通道切成多段。
+                    for channel, sub_run in self._split_run_by_channel(run):
+                        await self._send_forward_run(rule, target_id, sub_run, channel)
 
         except Exception as e:
             logger.error(
@@ -241,7 +251,53 @@ class SenderMiddleware(Middleware):
             except Exception as cl_e:
                 logger.warning(f"cleanup source failed: {cl_e}")
 
-    async def _send_forward_run(self, rule, target_id, run):
+    def _assign_channels(self, rule, units):
+        """为每个发送单元（相册整体 / 单条）决定通道，并把决定写回 ctx。
+
+        三个不变量（比开关更硬）：
+          1. 决策单位是**单元**，相册整组同一个通道；
+          2. 一旦写进 ctx.metadata['send_channel'] 就不再改 —— 重试 / 重排队 / 重启都走同一条，
+             因为 Telegram 的 random_id 去重按账号隔离，换账号等于放行第二次发送；
+          3. 默认模式（user_only）下 pick_channel 恒返回 user → 零行为变化。
+        """
+        for unit in units:
+            sticky = None
+            for c in unit['ctxs']:
+                value = c.metadata.get('send_channel')
+                if value:
+                    sticky = value
+                    break
+            source_chat_id = unit['ctxs'][0].chat_id
+            channel = pick_channel(rule.id, unit['key'], source_chat_id=source_chat_id, sticky=sticky)
+            unit['channel'] = channel
+            for c in unit['ctxs']:
+                c.metadata['send_channel'] = channel
+
+        if send_channels.is_multi():
+            counts = {}
+            for u in units:
+                counts[u['channel']] = counts.get(u['channel'], 0) + 1
+            logger.debug(
+                f"🔀 [发送器] 通道分配: rule={rule.id} 单元={len(units)} 分布={counts}"
+            )
+
+    def _split_run_by_channel(self, run):
+        """把一段相邻同模式的 forward run 按单元通道切成多段（保持原顺序）。
+
+        只切 forward：copy 是一个单元一次发送，本来就不会跨通道合并。
+        """
+        buckets = {}
+        order = []
+        for unit in run['units']:
+            channel = unit.get('channel', CHANNEL_USER)
+            if channel not in buckets:
+                buckets[channel] = {'mode': run['mode'], 'units': [], 'ctxs': []}
+                order.append(channel)
+            buckets[channel]['units'].append(unit)
+            buckets[channel]['ctxs'].extend(unit['ctxs'])
+        return [(channel, buckets[channel]) for channel in order]
+
+    async def _send_forward_run(self, rule, target_id, run, channel: str = CHANNEL_USER):
         """一段连续 forward 用一次（或按块分批的）批量请求发出去。"""
         ctxs = run['ctxs']
         primary_ctx = ctxs[0]
@@ -271,11 +327,12 @@ class SenderMiddleware(Middleware):
             )
             details = await retry_manager.execute(
                 forward_messages_queued,
-                primary_ctx.client,
+                client_for(channel, primary_ctx),
                 source_chat_id=primary_ctx.chat_id,
                 target_chat_id=target_id,
                 messages=ids,
                 message_thread_id=message_thread_id,
+                channel=channel,
                 return_details=True,
             )
             failed_ids = {}
@@ -290,10 +347,11 @@ class SenderMiddleware(Middleware):
                         'ok': False,
                         'exc': PermanentError(str(failed_ids[int(c.message_id)])),
                         'mode': 'forward',
+                        'channel': channel,
                     }
                 else:
                     c.metadata[_outcome_key(rule)] = {
-                        'ok': True, 'mode': 'forward', 'sent_ids': sent_ids,
+                        'ok': True, 'mode': 'forward', 'sent_ids': sent_ids, 'channel': channel,
                     }
             logger.debug(
                 f"🚀 [发送器] 纯转发执行成功: 目标={target_id}, 规则ID={rule.id}, 条数={len(sent_ids)}"
@@ -301,7 +359,7 @@ class SenderMiddleware(Middleware):
         except Exception as e:
             # 整段失败：本段每条 ctx 各自标记（shared future 不会互相污染）
             for c in ctxs:
-                c.metadata[_outcome_key(rule)] = {'ok': False, 'exc': e, 'mode': 'forward'}
+                c.metadata[_outcome_key(rule)] = {'ok': False, 'exc': e, 'mode': 'forward', 'channel': channel}
 
     async def _send_copy_unit(self, rule, target_id, unit):
         """copy 单元：单条一次 / 相册一次多媒体。
@@ -320,7 +378,8 @@ class SenderMiddleware(Middleware):
             from core.helpers.unified_sender import UnifiedSender
             from core.helpers.smart_retry import retry_manager
 
-            sender = UnifiedSender(primary_ctx.client)
+            channel = unit.get('channel', CHANNEL_USER)
+            sender = UnifiedSender(client_for(channel, primary_ctx))
             send_kwargs = {
                 'buttons': buttons,
                 'reply_to': reply_to,
@@ -344,16 +403,20 @@ class SenderMiddleware(Middleware):
                 target_id,
                 text=final_text,
                 media=media_to_send,
+                channel=channel,
                 **send_kwargs
             )
             for c in ctxs:
-                c.metadata[_outcome_key(rule)] = {'ok': True, 'mode': 'copy'}
+                c.metadata[_outcome_key(rule)] = {'ok': True, 'mode': 'copy', 'channel': channel}
             logger.debug(
                 f"🚀 [发送器] 消息发送成功 (Unified): 目标={target_id}, 规则ID={rule.id}, 条数={len(ctxs)}"
             )
         except Exception as e:
             for c in ctxs:
-                c.metadata[_outcome_key(rule)] = {'ok': False, 'exc': e, 'mode': 'copy'}
+                c.metadata[_outcome_key(rule)] = {
+                    'ok': False, 'exc': e, 'mode': 'copy',
+                    'channel': unit.get('channel', CHANNEL_USER),
+                }
 
     async def _emit_success(self, ctx, rule, target_id, outcome):
         """按条发 FORWARD_SUCCESS（统计 / rule_logs / chat_statistics 都靠它计数）。"""
@@ -373,6 +436,7 @@ class SenderMiddleware(Middleware):
                 "target_id": target_id,
                 "timestamp": ctx.message_obj.date.isoformat(),
                 "mode": mode,
+                "channel": outcome.get('channel') or CHANNEL_USER,
                 "used_ai_summary": bool(ctx.metadata.get('ai_summary') and getattr(rule, 'is_summary', False)),
                 "duration": duration,
                 "msg_text": modified_text or ctx.message_obj.text,

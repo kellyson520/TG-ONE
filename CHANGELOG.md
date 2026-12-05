@@ -1,3 +1,32 @@
+## 📅 2026-12-05 更新摘要
+
+### 🏗️ v1.4.0: 发送通道抽象层（为多通道 / 多账号扩容铺路）
+
+- **为什么**: 当前容量天花板是「一个 user session 对同一个 chat 的 flood 上限」（实测 20~25 条/分）。
+  再往上只能加通道（第二个账号 / bot），但旧代码里**没有「通道」这个概念** —— 发送直接调 `ctx.client`，
+  限流键只用 `target_chat_id`。加通道要改遍每条发送路径，而且两条通道共用一把限流锁
+  （A 吃 FloodWait，B 一起冻住 → 吞吐不升反降）。
+- **新增 `services/send_channel.py`**: `SendChannel` / `ChannelRegistry` / `pick_channel` /
+  `scope` / `client_for` / `random_id_tag`。未来加通道只是注册一个 `SendChannel`，不动发送逻辑。
+- **决策单位是发送单元（相册整体 / 单条）**，不是 ctx —— 相册天然整组同通道，永不被拆散。
+- **通道数量不设上限**: 分流按注册表的加权轮次算（user 打头、其余按名字排序保证确定性），
+  未来接第二个 user 账号只需 `send_channels.register(SendChannel(name="user2", ...))`，pick 逻辑不用改。
+- **稳定哈希而非轮转**: 轮转在重试重入时推进计数器换账号，而 Telegram 的 random_id 去重
+  **按账号隔离**，跨账号拦不住 → 同一条消息落两份。稳定哈希对 (rule, 单元) 恒等，重试不迁移。
+- **粘性**: 通道决策写进 `ctx.metadata['send_channel']` 后不再改变，重试 / 重排队 / 重启都走同一条。
+- **限流键按通道隔离**: `run_guarded_operation(channel=...)`；user 通道的键与历史**逐字相同**（恒等返回）。
+- **random_id 带通道标签**，user 通道保留原值（历史回包对账不乱）。
+- **启动注册 + preflight**: `bootstrap` 只有 bot 真能读到源（频道需管理员 / 群需成员）才注册该通道。
+- **实体预热按 client 分桶**，bot 的预热不吃 user 的 60s 冷却。
+- **默认关闭，零行为变化**: `SEND_CHANNEL_MODE=user_only` 时 `pick_channel()` 恒 `user`、
+  `scope()` 恒等、`random_id` 同旧值、去重键不含通道。
+  开关：`SEND_CHANNEL_MODE` / `SEND_CHANNEL_SPLIT_WEIGHTS` / `SEND_CHANNEL_BOT_SOURCES` /
+  `SEND_CHANNEL_FAILOVER` / `SEND_CHANNEL_BOT_DISABLE_ON_ERROR`（兼容 `FORWARD_CHANNEL_MODE` 别名）。
+- **修复**: copy 路径 pair 限流键字面量 `bot->{target}` → `nosource->{target}`
+  （那个 "bot" 与真正的 bot 通道无关，多通道下会让无源发送与 bot 通道共用一把锁）。
+- **测试**: 新增 29 个用例（`test_send_channel.py` 13 / `test_sender_channel_dispatch.py` 9 /
+  `test_queue_channel_scope.py` 7），已进 CI 冒烟清单。
+
 ## 📅 2026-12-04 更新摘要
 
 ### 🚀 v1.3.2: 批量转发按条记账 + 混合模式拆批 + 背压阈值配置化 (Batch Forward Correctness)

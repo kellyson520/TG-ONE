@@ -45,9 +45,11 @@ class UnifiedSender:
     def _prepare_kwargs(self, kwargs: dict) -> dict:
         """Filter and prepare safe kwargs for Telethon."""
         valid_keys = [
-            'reply_to', 'buttons', 'message_thread_id', 
-            'parse_mode', 'link_preview', 'formatting_entities', 
-            'schedule', 'silent', 'background'
+            'reply_to', 'buttons', 'message_thread_id',
+            'parse_mode', 'link_preview', 'formatting_entities',
+            'schedule', 'silent', 'background',
+            # 发送通道：由 queue_service 消费（限流键按通道隔离），最终不会落到 Telethon
+            'channel',
         ]
         return {k: v for k, v in kwargs.items() if k in valid_keys and v is not None}
 

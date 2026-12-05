@@ -27,6 +27,51 @@ except Exception:  # 目录不可写时不要拦住启动，交给 SQLite 自己
 # 事件循环异常处理器重入标志（模块级，handler 内用 global 访问）
 _HANDLER_BUSY = False
 
+# 事件循环未处理异常的计数与「首次带堆栈」记录。
+# 线上实测：同一个 RecursionError 会在几分钟内成对重复出现十几次，每次都打整段 context
+# 只能看到 `<Timeout [active] when=...>` 这种句柄 repr，看不到真正抛出点。
+# 所以：每种异常签名只在第一次打完整堆栈（exc_info），之后降级成计数，避免刷屏又保住证据。
+_LOOP_EXC_COUNTS: dict = {}
+_LOOP_EXC_FULL_LOGGED: set = set()
+_LOOP_EXC_WARN_LIMIT = 5
+
+
+def _loop_exc_signature(exception, message) -> str:
+    """异常签名：类型 + 摘要。用于把「同一个坑」归并成一条，而不是每次新开一条。"""
+    if exception is not None:
+        return "%s|%s" % (type(exception).__name__, str(exception)[:120])
+    return "NoException|%s" % (str(message or "")[:120])
+
+
+def _record_loop_exception(logger, context) -> None:
+    """记录一次事件循环未处理异常（首个带堆栈，后续只计数）。
+
+    单独成函数是为了能单测 —— 这段代码在 `if __name__ == '__main__'` 块里时完全无法验证。
+    """
+    message = context.get("message")
+    exception = context.get("exception")
+    signature = _loop_exc_signature(exception, message)
+
+    seen = _LOOP_EXC_COUNTS.get(signature, 0) + 1
+    _LOOP_EXC_COUNTS[signature] = seen
+    brief = str(message or "")[:300]
+
+    if signature not in _LOOP_EXC_FULL_LOGGED:
+        _LOOP_EXC_FULL_LOGGED.add(signature)
+        exc_info = None
+        if exception is not None:
+            exc_info = (type(exception), exception, exception.__traceback__)
+        logger.error(
+            "事件循环未处理异常(首次记录，含堆栈): %s | 句柄=%s", signature, brief, exc_info=exc_info,
+        )
+    elif seen <= _LOOP_EXC_WARN_LIMIT:
+        logger.warning("事件循环未处理异常(重复 #%d): %s | 句柄=%s", seen, signature, brief)
+    else:
+        logger.debug("事件循环未处理异常(累计 %d 次): %s", seen, signature)
+
+
+
+
 
 
 if platform.system() == 'Windows':
@@ -183,7 +228,9 @@ if __name__ == '__main__':
                 return
 
             try:
-                logger.error(f"事件循环未处理异常: {str(context)[:800]}")
+                # [FIX] 原来是 f"...{str(context)[:800]}" —— 只有句柄 repr，没有堆栈，
+                # 线上 12 次 RecursionError 全靠这句日志，等于什么都没记下来。
+                _record_loop_exception(logger, context)
             except Exception:
                 pass
         finally:

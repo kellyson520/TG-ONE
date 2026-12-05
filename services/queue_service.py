@@ -318,6 +318,7 @@ class MessageQueueService:
                 await asyncio.sleep(1)
 
 from core.config import settings
+from services.send_channel import scope as channel_scope
 
 class TelegramQueueService:
     """Telegram API 限流与并发管理服务"""
@@ -385,9 +386,20 @@ class TelegramQueueService:
         for key, _ in oldest:
             self._flood_wait_until.pop(key, None)
 
-    async def run_guarded_operation(self, target_chat_id, source_chat_id, operation_name, func, handle_flood_wait_sleep=True):
-        target_key = str(target_chat_id)
-        pair_key = f"{source_chat_id}->{target_chat_id}" if source_chat_id else f"bot->{target_chat_id}"
+    async def run_guarded_operation(self, target_chat_id, source_chat_id, operation_name, func,
+                                    handle_flood_wait_sleep=True, channel: str = "user"):
+        """节流闸门 + 熔断 + FloodWait 记账。
+
+        channel: 发送通道名（默认 user）。限流键**必须**按通道隔离，否则多通道时
+        A 通道吃到的 FloodWait 会把 B 通道一起冻住，吞吐不升反降。
+        user 通道的键与历史实现逐字相同（channel_scope 对 user 是恒等返回）。
+
+        顺带修掉一处历史笔误：copy 路径 source_chat_id 为 None 时旧代码把 pair 键写成
+        f"bot->{target}" —— 那个字面量 "bot" 与真正的 bot 通道毫无关系，多通道下会让
+        "无源（copy）发送"与"bot 通道"共用一把锁，互相堵死。改成 nosource。
+        """
+        target_key = channel_scope(channel, str(target_chat_id))
+        pair_key = channel_scope(channel, f"{source_chat_id or 'nosource'}->{target_chat_id}")
         async def _run_with_retry():
             backoff = [0.0, 0.7, 1.5]
             last_exc = None
@@ -509,21 +521,25 @@ def _is_retryable_queue_error(error: Exception) -> bool:
 
 async def send_message_queued(client, target_chat_id, message, **kwargs):
     handle_flood_wait_sleep = _pop_handle_flood_wait_sleep(kwargs)
+    channel = kwargs.pop("channel", "user")
     return await telegram_queue_service.run_guarded_operation(
         target_chat_id,
         None,
         "SendMsg",
         lambda: client.send_message(target_chat_id, message, **kwargs),
         handle_flood_wait_sleep=handle_flood_wait_sleep,
+        channel=channel,
     )
 async def send_file_queued(client, target_chat_id, file, **kwargs):
     handle_flood_wait_sleep = _pop_handle_flood_wait_sleep(kwargs)
+    channel = kwargs.pop("channel", "user")
     return await telegram_queue_service.run_guarded_operation(
         target_chat_id,
         None,
         "SendFile",
         lambda: client.send_file(target_chat_id, file, **kwargs),
         handle_flood_wait_sleep=handle_flood_wait_sleep,
+        channel=channel,
     )
 _BATCH_KWARGS = ("silent", "background", "with_my_score")
 
@@ -539,6 +555,7 @@ async def forward_messages_queued(client, source_chat_id, target_chat_id, messag
     """
     return_details = bool(kwargs.pop("return_details", False))
     message_thread_id = kwargs.pop("message_thread_id", None)
+    channel = kwargs.pop("channel", "user")
     batch_kwargs = {k: v for k, v in kwargs.items() if k in _BATCH_KWARGS}
     handle_flood_wait_sleep = _pop_handle_flood_wait_sleep(kwargs)
 
@@ -570,6 +587,7 @@ async def forward_messages_queued(client, source_chat_id, target_chat_id, messag
                     message_thread_id=message_thread_id, **batch_kwargs
                 ),
                 handle_flood_wait_sleep=handle_flood_wait_sleep,
+                channel=channel,
             )
             sent_ids = list(ids)
             results = res
@@ -592,6 +610,7 @@ async def forward_messages_queued(client, source_chat_id, target_chat_id, messag
                         lambda m=msg_id: client.forward_messages(
                             target_chat_id, m, from_peer=source_chat_id, **single_kwargs),
                         handle_flood_wait_sleep=handle_flood_wait_sleep,
+                channel=channel,
                     )
                     results.append(res_one)
                     sent_ids.append(msg_id)
@@ -614,13 +633,15 @@ async def forward_messages_queued(client, source_chat_id, target_chat_id, messag
         "Forward",
         lambda: client.forward_messages(target_chat_id, messages, from_peer=source_chat_id, **single_kwargs),
         handle_flood_wait_sleep=handle_flood_wait_sleep,
+        channel=channel,
     )
     if return_details:
         return {"sent_ids": list(ids), "failed_ids": {}, "results": res}
     return res
 
-_ENTITY_WARM_LOCK: Optional[asyncio.Lock] = None
-_ENTITY_WARM_LAST_TS: float = 0.0
+# 按 client 分桶：bot 通道的预热绝不能吃掉 user 通道的 60s 冷却（反之亦然）
+_ENTITY_WARM_LOCKS: Dict[int, "asyncio.Lock"] = {}
+_ENTITY_WARM_LAST_TS: Dict[int, float] = {}
 
 
 def _is_entity_cache_miss(exc: BaseException) -> bool:
@@ -634,21 +655,23 @@ async def _warm_entities_once(client) -> bool:
     Returns:
         True 表示刚补过缓存（可以重试一次），False 表示处于冷却期（不要重试）
     """
-    global _ENTITY_WARM_LOCK, _ENTITY_WARM_LAST_TS
-    if _ENTITY_WARM_LOCK is None:
-        _ENTITY_WARM_LOCK = asyncio.Lock()
+    client_id = id(client)
+    lock = _ENTITY_WARM_LOCKS.get(client_id)
+    if lock is None:
+        lock = _ENTITY_WARM_LOCKS.setdefault(client_id, asyncio.Lock())
 
     cooldown = float(getattr(settings, "ENTITY_RECOVERY_COOLDOWN_S", 60) or 0)
     limit = int(getattr(settings, "ENTITY_CACHE_WARM_LIMIT", 500) or 0)
     if limit <= 0:
         return False
 
-    async with _ENTITY_WARM_LOCK:
+    async with lock:
         now = time.monotonic()
-        if now - _ENTITY_WARM_LAST_TS < cooldown:
-            logger.debug("实体缓存补偿处于冷却期（%.1fs 前刚补过）", now - _ENTITY_WARM_LAST_TS)
+        last = _ENTITY_WARM_LAST_TS.get(client_id, 0.0)
+        if now - last < cooldown:
+            logger.debug("实体缓存补偿处于冷却期（%.1fs 前刚补过）", now - last)
             return False
-        _ENTITY_WARM_LAST_TS = now
+        _ENTITY_WARM_LAST_TS[client_id] = now
         try:
             served = 0
             async for _ in client.iter_dialogs(limit=limit):
@@ -657,7 +680,7 @@ async def _warm_entities_once(client) -> bool:
             return True
         except (FloodWaitException, TransientError):
             # 拉 dialogs 本身被限流/抖动：必须上抛让队列退避，不能吞成"复缓存失败"
-            _ENTITY_WARM_LAST_TS = 0.0   # 让下一次还能立刻重试
+            _ENTITY_WARM_LAST_TS[client_id] = 0.0   # 让下一次还能立刻重试
             raise
         except Exception as e:
             logger.warning("实体缓存补偿失败: %s: %s", type(e).__name__, e)
