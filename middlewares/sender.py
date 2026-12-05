@@ -78,7 +78,25 @@ class SenderMiddleware(Middleware):
             for rule in forward_rules:
                 push_tasks.append(asyncio.create_task(self._push_rule_to_buffer(ctx, rule)))
 
-            results = await asyncio.gather(*push_tasks, return_exceptions=True)
+            # [RecursionError 根因之一] 这里原来用 asyncio.gather —— 它返回的是
+            # _GatheringFuture，而 _GatheringFuture.cancel() 的实现是：
+            #     for child in self._children:
+            #         if child.cancel(msg=msg): ...
+            # 一旦上层（wait_for / asyncio.timeout）取消，取消链就会沿着
+            # gather→child task→它等待的 gather→… 一路递归；线上实测递归 990 层
+            # 直接撞上 Python 的 1000 层上限（RecursionError in Task.cancel）。
+            # asyncio.wait 只是"等一组 task"，不构造聚合 future，取消只走一层。
+            try:
+                await asyncio.wait(push_tasks)
+            except asyncio.CancelledError:
+                for _t in push_tasks:
+                    _t.cancel()
+                raise
+
+            results = []
+            for _t in push_tasks:
+                _exc = _t.exception()
+                results.append(_exc if _exc is not None else _t.result())
             errors = [r for r in results if isinstance(r, BaseException)]
             for _err in errors:
                 logger.error(f"❌ [发送器] 规则推送失败: {_err!r}")

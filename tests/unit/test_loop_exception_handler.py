@@ -193,3 +193,21 @@ def test_dump_reports_deep_gather_nesting(monkeypatch):
 
     first = logger.error.call_args_list[0]
     assert first.args[2] == 51, "应该报出 gather 嵌套的 51 层，而不是 task 的 2 层"
+
+
+def test_depth_sees_deep_branch_not_just_first_child():
+    """线上真实形态：第一个孩子很浅，深层分支在后面的兄弟里。"""
+    deep = SimpleNamespace(_fut_waiter=None, _children=None)
+    for _ in range(40):
+        deep = SimpleNamespace(_fut_waiter=None, _children=[deep])
+    root = SimpleNamespace(_fut_waiter=None, _children=[SimpleNamespace(_fut_waiter=None, _children=None), deep])
+
+    assert entry._chain_depth(root) == 42, "只看第一个孩子会低估成 2"
+
+
+def test_depth_handles_cycles():
+    """防御：真实对象的父子关系不该有环，但有也不能把异常处理器卡死。"""
+    a = SimpleNamespace(_fut_waiter=None, _children=None)
+    b = SimpleNamespace(_fut_waiter=a, _children=[a])
+    a._children = [b]
+    assert entry._chain_depth(a) < 10

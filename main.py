@@ -69,12 +69,40 @@ def _next_hop(node):
     return None
 
 
-def _chain_depth(node, max_depth: int = 2000) -> int:
-    depth = 0
-    while node is not None and depth < max_depth:
-        node = _next_hop(node)
-        depth += 1
-    return depth
+def _chain_depth(node, max_depth: int = 2000, max_nodes: int = 20000) -> int:
+    """整棵「等待树」的最大深度（不是只看第一个孩子）。
+
+    线上教训：gather 的 _children 有多个，deep 分支往往不在第一个，只看第一支会
+    低估 —— 曾经报「最深 4 层」，但取消链实际递归了 990 层。
+    """
+    if node is None:
+        return 0
+    seen = set()
+    best = 0
+    stack = [(node, 1)]
+    visited = 0
+    while stack and visited < max_nodes:
+        cur, depth = stack.pop()
+        visited += 1
+        if depth > best:
+            best = depth
+        if best >= max_depth:
+            return best
+        key = id(cur)
+        if key in seen:
+            continue
+        seen.add(key)
+        nxt = getattr(cur, "_fut_waiter", None)
+        if nxt is not None:
+            stack.append((nxt, depth + 1))
+        children = getattr(cur, "_children", None)
+        if children:
+            try:
+                for child in children:
+                    stack.append((child, depth + 1))
+            except TypeError:
+                pass
+    return best
 
 
 def _task_chain_labels(task, max_depth: int = 60):
