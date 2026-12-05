@@ -136,6 +136,7 @@ jobs:
             tests/unit/test_loop_exception_handler.py \
             tests/unit/services/test_none_stat_regressions.py \
             tests/unit/core/helpers/test_dialog_timeout_trap.py \
+            tests/unit/handlers/test_menu_controller_contract.py \
             tests/unit/services/test_queue_channel_scope.py \
             tests/unit/services/test_session_history_backpressure.py \
             tests/unit/core/test_settings_batch_alias.py \
