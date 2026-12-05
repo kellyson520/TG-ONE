@@ -11,6 +11,33 @@ from core.helpers.realtime_stats import realtime_stats_cache
 
 logger = logging.getLogger(__name__)
 
+
+def _as_number(value, default: float = 0.0) -> float:
+    """把「可能是 None / 字符串 / 空」的统计值安全转成数字。
+
+    线上教训（2026-12-05）：
+        Export logs to CSV failed: unsupported operand type(s) for /: 'NoneType' and 'int'
+
+    `dict.get(k, 0)` 只在**键不存在**时给默认值；键存在但值是 None 时原样返回 None。
+    rule_logs.processing_time 允许为空（被过滤/未处理完的记录），于是
+    `log.get('processing_time', 0) / 1000` 直接把整个导出打成 TypeError。
+    """
+    if value is None:
+        return default
+    if isinstance(value, bool):  # bool 是 int 的子类，别让 True 变成 1.0
+        return float(value)
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        logger.debug("统计值无法转数字，按 %s 处理: %r", default, value)
+        return default
+
+
+def _format_latency_ms(value) -> str:
+    """毫秒 → '0.123s'，容忍 None / 脏值。CSV 导出用时延格式化统一走这里。"""
+    return f"{_as_number(value) / 1000:.3f}s"
+
+
 class AnalyticsService:
     """
     数据分析服务
@@ -116,8 +143,8 @@ class AnalyticsService:
                 'data_size_mb': system_status.get('system_resources', {}).get('total_size_mb', 0.0),
                 'saved_traffic_bytes': (fs.get('today') or {}).get('saved_traffic_bytes', 0) if isinstance(fs, dict) else 0,
                 'trend': {
-                    'text': '📈 稳步增长' if forward_stats.get('total_forwards', 0) > yesterday_total else '⏸️ 待机中',
-                    'percentage': round((forward_stats.get('total_forwards', 0) - yesterday_total) / yesterday_total * 100, 1) if yesterday_total > 0 else 0
+                    'text': '📈 稳步增长' if _as_number(forward_stats.get('total_forwards')) > _as_number(yesterday_total) else '⏸️ 待机中',
+                    'percentage': round((_as_number(forward_stats.get('total_forwards')) - _as_number(yesterday_total)) / _as_number(yesterday_total) * 100, 1) if _as_number(yesterday_total) > 0 else 0
                 },
                 'hourly': [{'hour': k, 'count': v} for k, v in detailed.get('time_analysis', {}).get('hourly_today', {}).items()]
             }
@@ -801,7 +828,7 @@ class AnalyticsService:
                         log.get('rule_id'),
                         log.get('message_type'),
                         log.get('action'),
-                        f"{log.get('processing_time', 0)/1000:.3f}s",
+                        _format_latency_ms(log.get('processing_time')),
                         (log.get('message_text') or '')[:200]
                     ])
             
