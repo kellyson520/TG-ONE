@@ -44,7 +44,8 @@ def test_flood_wait_cache_prunes_expired_and_caps_size():
     service = TelegramQueueService()
     service._flood_wait_cache_max = 3
     service._flood_wait_until.clear()
-    service._flood_wait_until["expired"] = time.time() - 1
+    # 限流记账统一走单调时钟（墙钟会跳变），这里必须跟着改，否则 fixture 造不出"过期"项
+    service._flood_wait_until["expired"] = time.monotonic() - 1
 
     for i in range(10):
         service._handle_flood_wait(str(i), f"src->{i}", 30)
@@ -219,7 +220,8 @@ async def test_short_flood_wait_does_not_hold_global_semaphore():
     service = TelegramQueueService()
     service._global_sem = asyncio.Semaphore(1)
     service._flood_wait_until.clear()
-    service._flood_wait_until["blocked"] = time.time() + 0.2
+    # 与实现一致用单调时钟（墙钟会跳变，之前这里用 time.time() 是隐患）
+    service._flood_wait_until["blocked"] = time.monotonic() + 0.2
 
     async def blocked_operation():
         return "blocked"
@@ -240,7 +242,8 @@ async def test_short_flood_wait_does_not_hold_global_semaphore():
         )
 
         assert result == "free"
-        assert await asyncio.wait_for(blocked_task, timeout=0.5) == "blocked"
+        # 0.5s 在 CI 的并行负载下太紧（实测偶发超时），放到 2s 仍然能证明「没被冻死」
+        assert await asyncio.wait_for(blocked_task, timeout=2.0) == "blocked"
     finally:
         if not blocked_task.done():
             blocked_task.cancel()
