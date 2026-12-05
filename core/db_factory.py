@@ -129,9 +129,13 @@ class DbFactory:
                 connect_args={"check_same_thread": False, "timeout": 30}
             )
 
+            # 顺序要紧：必须**先注册 PRAGMA 监听器，再借连接**。
+            # 反过来（先 connect 后 setup）会让这条预热连接带着 SQLite 默认档位
+            # （cache 2MB / mmap 0 / temp DEFAULT）回到池里，之后谁复用到它
+            # 就按默认档位跑 —— 线上 /healthz 的 pragma 探针就是这么发现它的。
+            from core.helpers.sqlite_config import setup_sqlite_performance
+            setup_sqlite_performance(_engine)
             with _engine.connect() as conn:
-                from core.helpers.sqlite_config import setup_sqlite_performance
-                setup_sqlite_performance(_engine)
                 conn.execute(text("SELECT 1"))
                 conn.commit()
         return _engine
