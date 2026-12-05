@@ -54,8 +54,15 @@ class ConnectionManager:
         self._stats = {
             "total_broadcasts": 0,
             "throttled_count": 0,
-            "messages_merged": 0
+            "messages_merged": 0,
+            "dead_clients": 0,
         }
+
+        # 已判定失效、等待摘除的客户端 {client_id: 首次失败时间}
+        # 没有这张表时，同一批并发广播会对同一个死连接各报一次错 —— 线上出现过
+        # 一秒内十几条 "广播失败 [client_xxx]: "（异常 str() 为空，什么信息都没有）。
+        self._dead_clients: Dict[str, float] = {}
+        self._dead_log_interval = 60.0
     
     async def connect(self, websocket: WebSocket, client_id: str):
         """建立连接"""
@@ -73,14 +80,31 @@ class ConnectionManager:
         })
     
     async def disconnect(self, client_id: str):
-        """断开连接"""
+        """断开连接（幂等：重复调用不报错，也不刷日志）"""
         async with self._lock:
-            if client_id in self.active_connections:
-                del self.active_connections[client_id]
+            existed = self.active_connections.pop(client_id, None) is not None
             # 从所有订阅中移除
             for topic in self.subscriptions.values():
                 topic.discard(client_id)
-        logger.info(f"WebSocket 客户端断开: {client_id}")
+            self._dead_clients.pop(client_id, None)
+            self._stats["dead_clients"] = len(self._dead_clients)
+        if existed:
+            logger.info(f"WebSocket 客户端断开: {client_id}")
+
+    def _note_dead_client(self, client_id: str, detail: str) -> None:
+        """记录一次发送失败：同一客户端只报一次 warning，其余降到 debug。
+
+        为什么要去重：一轮广播里同一个客户端可能被并发命中十几次，而
+        `WebSocketDisconnect` 这类异常的 str() 是空串，日志里就变成
+        「广播失败 [client_x]: 」×十几行 —— 既没有信息量又把 app.log 撑爆。
+        """
+        first = client_id not in self._dead_clients
+        self._dead_clients[client_id] = time.monotonic()
+        self._stats["dead_clients"] = len(self._dead_clients)
+        if first:
+            logger.warning(f"WebSocket 客户端已失效，摘除 [{client_id}]: {detail}")
+        else:
+            logger.debug(f"WebSocket 重复发送失败 [{client_id}]: {detail}")
     
     async def subscribe(self, client_id: str, topic: str) -> bool:
         """订阅主题"""
@@ -101,12 +125,15 @@ class ConnectionManager:
     
     async def send_personal(self, client_id: str, message: dict):
         """发送私人消息"""
-        if client_id in self.active_connections:
-            try:
-                await self.active_connections[client_id].send_json(message)
-            except Exception as e:
-                logger.error(f"发送消息失败 [{client_id}]: {e}")
-                await self.disconnect(client_id)
+        ws = self.active_connections.get(client_id)
+        if ws is None:
+            return
+        try:
+            await ws.send_json(message)
+        except Exception as e:
+            detail = f"{type(e).__name__}: {e}" if str(e) else type(e).__name__
+            self._note_dead_client(client_id, detail)
+            await self.disconnect(client_id)
     
     async def broadcast(self, message: dict, topic: Optional[str] = None, throttle: bool = False):
         """
@@ -191,13 +218,22 @@ class ConnectionManager:
         
         disconnected = []
         for client_id in targets:
-            try:
-                await self.active_connections[client_id].send_json(message)
-            except Exception as e:
-                logger.error(f"广播失败 [{client_id}]: {e}")
+            if client_id in self._dead_clients:
                 disconnected.append(client_id)
-        
-        # 清理断开的连接
+                continue
+            ws = self.active_connections.get(client_id)
+            if ws is None:
+                disconnected.append(client_id)
+                continue
+            try:
+                await ws.send_json(message)
+            except Exception as e:
+                # 必须带异常类型：WebSocketDisconnect 的 str() 是空串
+                detail = f"{type(e).__name__}: {e}" if str(e) else type(e).__name__
+                self._note_dead_client(client_id, detail)
+                disconnected.append(client_id)
+
+        # 清理断开的连接（disconnect 幂等）
         for client_id in disconnected:
             await self.disconnect(client_id)
         

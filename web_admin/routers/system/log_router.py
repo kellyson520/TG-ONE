@@ -162,48 +162,93 @@ async def list_logs(user = Depends(admin_required)):
 
 @router.get("/logs/view", response_model=ResponseSchema)
 async def view_log(
-    filename: str = Query(...), 
+    filename: str = Query(...),
+    lines: int = Query(2000, ge=1, le=20000),
+    max_kb: int = Query(256, ge=16, le=1024),
     user = Depends(admin_required),
     config_service = Depends(deps.get_config_service)
 ):
-    """在线查看日志文件最后 N 字节"""
+    """在线查看日志尾部。
+
+    以前这里一次性回 1MB，前端把整段塞进 <pre> —— 一个 1.8MB 的 app.log 就是
+    92 万字符的 DOM，弱机/手机上「系统日志」页会直接卡死，看起来就是打不开。
+    现在改为：从文件末尾读起，先按字节封顶（max_kb），再按行数封顶（lines），
+    并回总量信息，前端照旧渲染 content 即可，只是短了很多。
+    """
     try:
         # 安全性检查：防止路径穿越
         if "/" in filename or "\\" in filename or filename.startswith("."):
             return ResponseSchema(success=False, error='无效的文件名')
-            
-        log_path = Path(settings.LOG_DIR) / filename
+
+        log_dir = Path(settings.LOG_DIR).absolute()
+        log_path = log_dir / filename
         if not log_path.exists() or not log_path.is_file():
             return ResponseSchema(success=False, error='文件不存在')
-            
+
+        # 上限还要受配置约束（运维可能需要更小的窗口）
         v_max = None
         if hasattr(settings, 'LOG_VIEW_MAX_BYTES'):
-             v_max = getattr(settings, 'LOG_VIEW_MAX_BYTES')
+            v_max = getattr(settings, 'LOG_VIEW_MAX_BYTES')
         if v_max is None:
-             v_max = await config_service.get('LOG_VIEW_MAX_BYTES')
-        
-        max_bytes = int(v_max) if v_max is not None else (1024 * 1024) # 默认 1MB
+            v_max = await config_service.get('LOG_VIEW_MAX_BYTES')
+        cfg_bytes = int(v_max) if v_max is not None else max_kb * 1024
+        read_bytes = min(max_kb * 1024, cfg_bytes)
+
         file_size = log_path.stat().st_size
-        
-        # 读取末尾部分
-        read_size = min(file_size, max_bytes)
-        content = ""
+        total_lines = _count_lines(log_path)
+
+        read_size = min(file_size, read_bytes)
         with open(log_path, 'rb') as f:
             if file_size > read_size:
                 f.seek(file_size - read_size)
-            content = f.read().decode('utf-8', errors='replace')
-            
+            raw = f.read()
+
+        text = raw.decode('utf-8', errors='replace')
+        tail_lines = text.splitlines()
+        # 从中间切下去的半个字符/半行不要
+        cut_by_bytes = file_size > read_size
+        if cut_by_bytes and len(tail_lines) > 1:
+            tail_lines = tail_lines[1:]
+        cut_by_lines = len(tail_lines) > lines
+        if cut_by_lines:
+            tail_lines = tail_lines[-lines:]
+
+        content = "\n".join(tail_lines)
         return ResponseSchema(
-            success=True, 
+            success=True,
             data={
                 'filename': filename,
                 'content': content,
-                'truncated': file_size > read_size,
-                'total_size': file_size
+                'truncated': bool(cut_by_bytes or cut_by_lines),
+                'total_size': file_size,
+                'total_lines': total_lines,
+                'returned_lines': len(tail_lines),
+                'max_kb': read_bytes // 1024,
             }
         )
     except Exception as e:
+        logger.error(f"读取日志失败 [{filename}]: {e}", exc_info=True)
         return ResponseSchema(success=False, error=str(e))
+
+
+def _count_lines(path, chunk_size: int = 1 << 20) -> int:
+    """大文件行数（分块数 \\n，不把整个文件读进内存）"""
+    count = 0
+    last_byte = b""
+    try:
+        with open(path, "rb") as f:
+            while True:
+                chunk = f.read(chunk_size)
+                if not chunk:
+                    break
+                count += chunk.count(b"\n")
+                last_byte = chunk[-1:]
+    except OSError:
+        return 0
+    # 末尾没有换行符时，最后一行也算一行
+    if last_byte and last_byte != b"\n":
+        count += 1
+    return count
 
 @router.get("/logs/download")
 async def download_log(filename: str = Query(...), user = Depends(admin_required)):
