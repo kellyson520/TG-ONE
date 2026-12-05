@@ -261,3 +261,38 @@ def test_analysis_hub_does_not_fake_zero():
     assert "未采集" in view.text
     assert "N/A" not in view.text
     assert "Unknown" not in view.text
+
+
+# ---------------------------------------------------------------- 自愈式采样
+@pytest.mark.asyncio
+async def test_sample_now_appends_one_point():
+    """面板打开时若历史为空，必须能立刻采到一个点。"""
+    from repositories.db_monitor import DatabaseMonitor
+
+    monitor = DatabaseMonitor()
+    assert monitor.get_metrics_summary() == {}
+
+    point = monitor.sample_now()
+
+    assert point is not None
+    summary = monitor.get_metrics_summary()
+    assert summary.get("sample_count") == 1
+    assert "cpu_usage" in summary and "connection_count" in summary
+
+
+def test_start_database_monitoring_is_idempotent():
+    """重复调用不该起第二个后台任务（面板兜底启动靠这个前提）。"""
+    import asyncio
+
+    from repositories import db_monitor as dbm
+
+    async def scenario():
+        await dbm.start_database_monitoring()
+        first = dbm._monitoring_task
+        await dbm.start_database_monitoring()
+        second = dbm._monitoring_task
+        await dbm.stop_database_monitoring()
+        return first, second
+
+    first, second = asyncio.new_event_loop().run_until_complete(scenario())
+    assert first is second

@@ -93,10 +93,22 @@ class AdminController(BaseController):
             # 之前这里是手搓的假 dashboard：slow_queries 恒为 []、connection_count 恒为 0，
             # 面板于是永远显示「慢查询 0 条 / 连接数 0.0」——看着像数据，其实一个都没采样。
             # 真正的数据源是 repositories.db_monitor.get_performance_dashboard()。
-            from repositories.db_monitor import get_performance_dashboard
+            from repositories import db_monitor as dbm
+
+            # 自愈式启动：后台监控的启动点在某条启动链上没跑到（生产日志里没有任何
+            # aux 服务记录），面板打开时再兜底启动一次 —— 幂等，重复调用无害。
+            try:
+                await dbm.start_database_monitoring()
+            except Exception as e:
+                logger.warning(f"启动数据库监控失败（面板仍会显示原因）: {e}")
 
             try:
-                dashboard_data = get_performance_dashboard()
+                dashboard_data = dbm.get_performance_dashboard()
+                # 首次打开面板时监控历史为空：立刻采一个点，别让用户看到「暂无数据」
+                live_metrics = dashboard_data.get('system_metrics') or {}
+                if not live_metrics.get('sample_count'):
+                    await asyncio.to_thread(dbm.db_monitor.sample_now)
+                    dashboard_data = dbm.get_performance_dashboard()
             except Exception as e:
                 logger.error(f"读取数据库监控数据失败: {e}", exc_info=True)
                 dashboard_data = {

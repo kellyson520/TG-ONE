@@ -237,6 +237,17 @@ async def main():
         # 注意：lifecycle.start() 内部在捕获严重异常时已调用过 stop()，此处不再重复调用
         sys.exit(1)
         
+    # --- 数据库性能监控（性能监控面板的唯一真实数据源）---
+    # bootstrap 里的启动点在生产上没生效（日志无任何 aux 服务记录），这里兜底再启一次：
+    # 幂等实现（_monitoring_task 已存在直接 return），重复调用无害。
+    try:
+        from repositories.db_monitor import start_database_monitoring
+
+        await start_database_monitoring()
+        logger.info("[DBMON] 数据库监控已启动(interval=60s) pid=%s", os.getpid())
+    except Exception as e:
+        logger.error("[DBMON] 启动数据库监控失败: %s", e, exc_info=True)
+
     # 4. 保持运行
     logger.info(f"系统主循环已启动 (PID: {os.getpid()}) - 按 Ctrl+C 停止")
     

@@ -237,6 +237,21 @@ class DatabaseMonitor:
         self.monitoring = False
         self.monitor_task = None
 
+    def sample_now(self) -> Optional["DatabaseMetrics"]:
+        """立刻采一个点并写进历史（面板打开时用来自证「有数据」）。
+
+        为什么需要它：监控是 60s 一次的后台任务，第一次打开性能面板时历史还是空的，
+        面板只能显示「尚无样本」。这里同步采一次（调用方负责放进线程池）。
+        """
+        try:
+            metrics = self._collect_metrics()
+        except Exception as e:
+            logger.error(f"[DBMonitor] sample_now 采集失败: {e}", exc_info=True)
+            return None
+        with self.lock:
+            self.metrics_history.append(metrics)
+        return metrics
+
     async def start_monitoring(self, interval: int = 60):
         """开始异步监控"""
         if self.monitoring:
