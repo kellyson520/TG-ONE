@@ -33,11 +33,46 @@ class RuleCRUDService:
     def set_bus(self, bus):
         """注入事件总线"""
         self._bus = bus
+    def _ensure_deps(self) -> None:
+        """懒注入兜底：从 Container 补齐 _db / _rule_repo。
+
+        为什么必须有这一层：本类是**模块级单例**（facade 底部 `rule_management_service =
+        RuleManagementService()`），依赖是 Container 的 property 里懒注入的（`set_db` /
+        `set_rule_repo`）。只要有代码在 Container 被首次访问**之前**直接
+        `from services.rule.facade import rule_management_service` 调用，self._rule_repo
+        就是 None —— 线上表现就是这一条：
+
+            AttributeError: 'NoneType' object has no attribute 'get_by_id'
+
+        （被 @handle_errors 接住，前端只看到"规则不存在"，真正的接线错误被静默吞掉。）
+
+        这里是「补齐」而不是「防御性 getattr(None)」：能补就补，补不到就抛出带上下文的
+        错误，绝不再让 None 参与调用。
+        """
+        if self._db is not None and self._rule_repo is not None:
+            return
+        try:
+            from core.container import get_container
+            container = get_container()
+        except Exception as e:  # pragma: no cover - 容器不可用属于启动期故障
+            raise RuntimeError(
+                "RuleCRUDService 依赖未注入且无法从 Container 补齐: %s" % e
+            ) from e
+
+        if self._db is None:
+            self._db = container.db
+        if self._rule_repo is None:
+            self._rule_repo = container.rule_repo
+        if self._rule_repo is None:  # pragma: no cover
+            raise RuntimeError("RuleCRUDService 拿不到 rule_repo（Container 未提供）")
+
+
     
     @handle_errors(default_return={'rules': [], 'total': 0, 'page': 0, 'page_size': 10})
     @log_execution()
     async def get_rule_list(self, page: int = 0, page_size: int = 10, search_query: str = None) -> Dict[str, Any]:
         """获取规则列表 (Updated to use standard Repo or direct DTO construction)"""
+        self._ensure_deps()
         async with self._db.get_session() as session:
             # Note: Repository get_all is strict pagination, but search query is complex dynamic.
             # For now, we keep manual construction but align output format.
@@ -107,6 +142,7 @@ class RuleCRUDService:
     @handle_errors(default_return={'success': False, 'error': 'Rule not found'})
     async def get_rule_detail(self, rule_id: int) -> Dict[str, Any]:
         """获取规则详情"""
+        self._ensure_deps()
         # Delegate to Repository for fetch
         rule_dto = await self._rule_repo.get_by_id(rule_id)
         
@@ -183,6 +219,7 @@ class RuleCRUDService:
 
     @handle_errors(default_return={'success': False, 'error': 'Rule creation failed'})
     async def create_rule(self, source_chat_id: str, target_chat_id: str, **settings) -> Dict[str, Any]:
+        self._ensure_deps()
         """创建新规则"""
         # Logic remains largely same but ensures cleanup
         # This writes to DB, so Repo should handle validation
@@ -236,6 +273,7 @@ class RuleCRUDService:
 
     @handle_errors(default_return={'success': False, 'error': 'Rule update failed'})
     async def update_rule(self, rule_id: int, **settings) -> Dict[str, Any]:
+        self._ensure_deps()
         async with self._db.get_session() as session:
             stmt = select(ForwardRule).options(
                 selectinload(ForwardRule.source_chat),
@@ -273,7 +311,8 @@ class RuleCRUDService:
 
     @handle_errors(default_return={'success': False, 'error': 'Rule deletion failed'})
     async def delete_rule(self, rule_id: int) -> Dict[str, Any]:
-         async with self._db.get_session() as session:
+        self._ensure_deps()
+        async with self._db.get_session() as session:
             stmt = select(ForwardRule).options(
                 selectinload(ForwardRule.source_chat),
                 selectinload(ForwardRule.target_chat)
