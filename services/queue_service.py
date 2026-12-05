@@ -13,6 +13,10 @@ logger = logging.getLogger(__name__)
 # 全局限流状态记录，供测试和监控使用
 _flood_wait_until = {}
 
+# 「限流已到期」的判定容差（秒）。asyncio.sleep 醒来后浮点残差可能还剩微秒级，
+# 严格 > 0 会把刚等到期的通道又判成限流中。
+_FLOOD_WAIT_EPSILON = 0.05
+
 
 def _is_retryable_telegram_operation_error(error: Exception) -> bool:
     if isinstance(error, (TransientError, TimeoutError, ConnectionError)):
@@ -373,7 +377,10 @@ class TelegramQueueService:
                 cache.pop(key, None)
 
     def _trim_flood_wait_cache(self):
-        now = time.time()
+        # [FIX] 必须与 _handle_flood_wait/_flood_wait_remaining 用同一个时钟。
+        # 之前这里留的 time.time() 与 monotonic 混用，会让刚写入的限流记录被当成
+        # 「早已过期」立刻删掉 —— 限流保护静默失效（单元测试当场抓到）。
+        now = time.monotonic()
         for key, until in list(self._flood_wait_until.items()):
             if until <= now:
                 self._flood_wait_until.pop(key, None)
@@ -493,7 +500,13 @@ class TelegramQueueService:
         return seconds * random.uniform(max(0.0, 1.0 - jitter), 1.0 + jitter)
 
     def _flood_wait_remaining(self, target_key: str) -> float:
-        return max(0.0, self._flood_wait_until.get(target_key, 0) - time.time())
+        # 用 monotonic 而不是 time.time()：这台机器上实测过墙钟跳变（日志时间戳从 15:4x
+        # 跳到 23:4x），墙钟回拨会让「限流已过期」判断成还有几十万秒，把通道冻死。
+        remaining = self._flood_wait_until.get(target_key, 0) - time.monotonic()
+        # 早过期容差：sleep(remaining) 醒来后可能还剩 1e-7 秒浮点残差，严格 `> 0`
+        # 就会把「刚等完」误判成「还在限流」并抛 FloodWaitException —— CI 上偶发失败
+        # 正是这个（test_short_flood_wait_does_not_hold_global_semaphore）。
+        return remaining if remaining > _FLOOD_WAIT_EPSILON else 0.0
 
     async def _sleep_or_raise_flood_wait(self, target_key: str) -> None:
         wait_seconds = self._flood_wait_remaining(target_key)
@@ -508,7 +521,7 @@ class TelegramQueueService:
     def _handle_flood_wait(self, target_key, pair_key, seconds):
         import random
         self._trim_flood_wait_cache()
-        self._flood_wait_until[target_key] = time.time() + float(seconds) * random.uniform(0.8, 1.2)
+        self._flood_wait_until[target_key] = time.monotonic() + float(seconds) * random.uniform(0.8, 1.2)
         self._trim_flood_wait_cache()
 
 telegram_queue_service = TelegramQueueService()
