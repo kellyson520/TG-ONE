@@ -450,6 +450,55 @@ class RuleRepository:
             return [ChatDTO.model_validate(c) for c in (await session.execute(stmt)).scalars().all()]
 
     @retry_on_db_lock(retries=5)
+    async def get_monitored_chat_ids(self, session=None) -> set:
+        """所有「已启用规则」覆盖的源聊天 ID 集合（含 -100 前缀等候选形态）。
+
+        监听器用它做入队前的过滤：用户账号在几百个会话里，不加过滤就会给**每条**消息
+        都建 process_message 任务，worker 再逐条 get_messages —— 线上 917 个 failed
+        任务（全部 "Source message not found"）和每小时 300+ 条告警噪声都是这么来的，
+        还白白消耗 API 配额（真规则反而更容易撞限流）。
+        """
+        try:
+            pc = get_persistent_cache()
+            raw = pc.get("rules:monitored_chat_ids")
+            if raw:
+                return {int(x) for x in loads_json(raw)}
+        except Exception as e:
+            logger.warning("Monitored chat ids cache read failed: %s", e)
+
+        ids: set = set()
+        async with self.db.get_session(session, readonly=True) as sess:
+            stmt_direct = (
+                select(Chat.telegram_chat_id)
+                .join(ForwardRule, ForwardRule.source_chat_id == Chat.id)
+                .where(ForwardRule.enable_rule == True)
+            )
+            stmt_mapped = (
+                select(Chat.telegram_chat_id)
+                .join(ForwardMapping, ForwardMapping.source_chat_id == Chat.id)
+                .join(ForwardRule, ForwardMapping.rule_id == ForwardRule.id)
+                .where(ForwardMapping.enabled == True)
+                .where(ForwardRule.enable_rule == True)
+            )
+            for stmt in (stmt_direct, stmt_mapped):
+                for row in await sess.execute(stmt):
+                    raw_id = row[0]
+                    if not raw_id:
+                        continue
+                    for cand in build_candidate_telegram_ids(raw_id):
+                        try:
+                            ids.add(int(cand))
+                        except (TypeError, ValueError):
+                            continue
+
+        try:
+            get_persistent_cache().set(
+                "rules:monitored_chat_ids", dumps_json(sorted(ids)), ttl=60
+            )
+        except Exception as e:
+            logger.warning("Monitored chat ids cache write failed: %s", e)
+        return ids
+
     async def get_priority_map(self, session=None) -> Dict[int, int]:
         """获取源聊天优先级映射 {telegram_chat_id(int): priority}"""
         try:

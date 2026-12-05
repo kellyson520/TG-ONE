@@ -182,6 +182,22 @@ class AnalyticsService:
             # 数据大小
             total_size_mb = await self.get_data_size_mb()
             
+            # 存储观测：真实数字 + 失败原因，绝不返回 Unknown（线上长期显示「存储占用: Unknown」）
+            storage: Dict[str, Any] = {}
+            try:
+                from services.storage_stats import format_storage_summary, get_storage_snapshot
+
+                storage = await get_storage_snapshot()
+                storage["summary"] = format_storage_summary(storage)
+            except Exception as e:
+                logger.error(f"存储统计失败: {e}", exc_info=True)
+                storage = {
+                    "summary": f"读取失败: {type(e).__name__}",
+                    "errors": [str(e)],
+                    "data_mb": None,
+                    "db_mb": None,
+                }
+
             system_resources = {
                 "cpu_percent": psutil.cpu_percent(interval=0.1),
                 "memory_percent": psutil.virtual_memory().percent,
@@ -231,6 +247,10 @@ class AnalyticsService:
             # 5. 组装返回数据 (对齐 MainMenuRenderer.render_system_hub)
             return {
                 "system_resources": system_resources,
+                # 面板渲染直接用这两个键：storage_summary 永远是一句人话（含失败原因），
+                # storage 是原始数字，方便以后做趋势/告警。
+                "storage_summary": storage.get("summary", ""),
+                "storage": storage,
                 "config_status": {
                     "forward_rules": forward_rules_status,
                     "smart_dedup": smart_dedup_status,

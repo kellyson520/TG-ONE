@@ -43,6 +43,68 @@ def _loop_exc_signature(exception, message) -> str:
     return "NoException|%s" % (str(message or "")[:120])
 
 
+def _next_hop(node):
+    """沿「它在等谁」往下走一层。
+
+    只跟 `_fut_waiter` 是不够的 —— 线上实测任务链最深只有 3 层，但 cancel 递归了 990 层。
+    真相是 CPython 的 `_GatheringFuture.cancel()`：
+
+        for child in self._children:
+            if child.cancel(msg=msg):   # ← 递归入口
+
+    也就是 **asyncio.gather() 嵌套**：一个 gather 的某个 child 又是 gather，再是 gather……
+    这种父子关系在 `_children` 里，不在 `_fut_waiter` 上，所以必须两条边都走。
+    """
+    if node is None:
+        return None
+    waiter = getattr(node, "_fut_waiter", None)
+    if waiter is not None:
+        return waiter
+    children = getattr(node, "_children", None)
+    if children:
+        try:
+            return next(iter(children))
+        except StopIteration:
+            return None
+    return None
+
+
+def _chain_depth(node, max_depth: int = 2000, max_nodes: int = 20000) -> int:
+    """整棵「等待树」的最大深度（不是只看第一个孩子）。
+
+    线上教训：gather 的 _children 有多个，deep 分支往往不在第一个，只看第一支会
+    低估 —— 曾经报「最深 4 层」，但取消链实际递归了 990 层。
+    """
+    if node is None:
+        return 0
+    seen = set()
+    best = 0
+    stack = [(node, 1)]
+    visited = 0
+    while stack and visited < max_nodes:
+        cur, depth = stack.pop()
+        visited += 1
+        if depth > best:
+            best = depth
+        if best >= max_depth:
+            return best
+        key = id(cur)
+        if key in seen:
+            continue
+        seen.add(key)
+        nxt = getattr(cur, "_fut_waiter", None)
+        if nxt is not None:
+            stack.append((nxt, depth + 1))
+        children = getattr(cur, "_children", None)
+        if children:
+            try:
+                for child in children:
+                    stack.append((child, depth + 1))
+            except TypeError:
+                pass
+    return best
+
+
 def _task_chain_labels(task, max_depth: int = 60):
     """沿 `_fut_waiter` 把一条「等谁」的链展开成可读标签。
 
@@ -66,7 +128,7 @@ def _task_chain_labels(task, max_depth: int = 60):
             labels.append("%s@%s" % (name, loc))
         else:
             labels.append("<无协程 %s>" % type(cur).__name__)
-        cur = getattr(cur, "_fut_waiter", None)
+        cur = _next_hop(cur)
         depth += 1
     return labels
 
@@ -86,11 +148,7 @@ def _dump_deepest_task_chains(loop, logger, top_n: int = 3, max_tasks: int = 300
 
     scored = []
     for task in tasks:
-        depth, cur = 0, task
-        while cur is not None and depth < 2000:
-            cur = getattr(cur, "_fut_waiter", None)
-            depth += 1
-        scored.append((depth, task))
+        scored.append((_chain_depth(task), task))
     scored.sort(key=lambda item: -item[0])
 
     logger.error("任务链诊断: 活跃任务 %d 个，最深 %d 层", len(tasks), scored[0][0])
@@ -167,6 +225,17 @@ logger = get_logger(__name__)
 
 async def main():
     """主入口函数"""
+    # --- 事件循环加固：把 asyncio 的递归取消改成迭代取消 ---
+    # 线上反复 RecursionError@asyncio/tasks.py:721（_GatheringFuture.cancel → child.cancel），
+    # 根因是嵌套 gather 的取消链深度≈树的深度，一撞上 1000 层递归上限就炸，
+    # 而且炸在 timeout 回调里（任务半死不活）。见 core/helpers/asyncio_cancel_guard.py。
+    try:
+        from core.helpers.asyncio_cancel_guard import install as _install_cancel_guard
+
+        _install_cancel_guard()
+    except Exception as _e:
+        logger.error("安装取消守卫失败（不影响启动）: %s", _e, exc_info=True)
+
     # --- 1. 升级后置处理 (关键插入点) ---
     # 在加载任何 ORM 模型或启动 Web 服务前执行
     # 确保数据库 Schema 与新代码匹配，并启动健康观察期
@@ -207,6 +276,17 @@ async def main():
         # 注意：lifecycle.start() 内部在捕获严重异常时已调用过 stop()，此处不再重复调用
         sys.exit(1)
         
+    # --- 数据库性能监控（性能监控面板的唯一真实数据源）---
+    # bootstrap 里的启动点在生产上没生效（日志无任何 aux 服务记录），这里兜底再启一次：
+    # 幂等实现（_monitoring_task 已存在直接 return），重复调用无害。
+    try:
+        from repositories.db_monitor import start_database_monitoring
+
+        await start_database_monitoring()
+        logger.info("[DBMON] 数据库监控已启动(interval=60s) pid=%s", os.getpid())
+    except Exception as e:
+        logger.error("[DBMON] 启动数据库监控失败: %s", e, exc_info=True)
+
     # 4. 保持运行
     logger.info(f"系统主循环已启动 (PID: {os.getpid()}) - 按 Ctrl+C 停止")
     
