@@ -42,6 +42,54 @@ class TelegramAPIOptimizer:
         # 连续失败次数，用来算指数退避的档位
         self._neg_fail_counts: Dict[str, int] = {}
 
+        # 已失败过的 id 再试时只给这么久的超时：不可达的 chat_id 不值得每轮都等满 5 秒
+        self._RETRY_TIMEOUT: float = 1.5
+        # 超时告警合并窗口：一轮定时任务会同时打十几个不可达 chat_id（线上 06:57:01
+        # 一秒内 13 条 WARNING，全是同一个模板），合并成一条更好读也更好查。
+        self._TIMEOUT_BURST_WINDOW: float = 2.0
+        self._timeout_burst: List[Tuple[str, int, float]] = []
+        self._timeout_flush_task: Optional[asyncio.Task] = None
+
+    def _note_entity_timeout(self, chat_id: Union[int, str], fails: int, ttl: float) -> None:
+        """登记一次 get_entity 超时，并在窗口结束后合并成一条告警。"""
+        self._timeout_burst.append((str(chat_id), fails, ttl))
+        task = self._timeout_flush_task
+        if task is None or task.done():
+            try:
+                self._timeout_flush_task = asyncio.create_task(self._delayed_timeout_flush())
+            except RuntimeError:
+                # 没有运行中的事件循环（同步调用场景）：直接刷掉，别把告警丢掉
+                self._flush_entity_timeouts()
+
+    async def _delayed_timeout_flush(self) -> None:
+        try:
+            await asyncio.sleep(self._TIMEOUT_BURST_WINDOW)
+        except asyncio.CancelledError:
+            raise
+        self._flush_entity_timeouts()
+
+    def _flush_entity_timeouts(self) -> int:
+        """把攒下的超时一次性报出去：只有 1 个就保持原样，多个则汇总成一条。"""
+        items, self._timeout_burst = self._timeout_burst, []
+        if not items:
+            return 0
+        if len(items) == 1:
+            chat_id, fails, ttl = items[0]
+            logger.warning(
+                f"获取聊天实体超时: {chat_id}（连续第 {fails} 次），冷却 {ttl:.0f}s"
+            )
+            return 1
+
+        chat_ids = [c for c, _, _ in items]
+        sample = ", ".join(chat_ids[:5]) + (" 等" if len(chat_ids) > 5 else "")
+        ttls = [t for _, _, t in items]
+        max_fails = max(f for _, f, _ in items)
+        logger.warning(
+            f"获取聊天实体超时 {len(items)} 个 chat_id（示例 {sample}；"
+            f"连续失败最高 {max_fails} 次，冷却 {min(ttls):.0f}~{max(ttls):.0f}s）"
+        )
+        return len(items)
+
     @cached(cache_name="chat_statistics", ttl=300)  # 缓存5分钟
     @log_performance("获取聊天统计", threshold_seconds=5.0)
     @handle_errors(default_return={}, log_error=False)  # 禁用默认错误日志
@@ -80,21 +128,23 @@ class TelegramAPIOptimizer:
 
         # ... (checking logic remains)
 
+        # 首次尝试给 5 秒（DNS/网络抖动需要余量）；已经失败过的 id 只给 1.5 秒。
+        # 线上这批 id 连续多轮都是 5.000s 精确超时 = 根本不可达，多等 3.5 秒纯属浪费。
+        fails_before = self._neg_fail_counts.get(chat_id_key, 0)
+        entity_timeout = 5.0 if fails_before == 0 else self._RETRY_TIMEOUT
         try:
-            # 获取聊天实体，增加 5 秒超时保护，防止 DNS 或挂起问题
+            # 获取聊天实体，超时保护，防止 DNS 或挂起问题
             chat_entity = await asyncio.wait_for(
-                self.client.get_entity(chat_id), timeout=5.0
+                self.client.get_entity(chat_id), timeout=entity_timeout
             )
         except asyncio.TimeoutError:
             # [FIX] 指数退避：连续失败越多次，冷却越久（120s 起，上限 6h），
-            # 这样已退群/私有的 chat_id 不会每轮定时任务都赔一次 5 秒超时。
-            fails = self._neg_fail_counts.get(chat_id_key, 0) + 1
+            # 这样已退群/私有的 chat_id 不会每轮定时任务都赔一次超时。
+            fails = fails_before + 1
             self._neg_fail_counts[chat_id_key] = fails
             ttl = min(self._NEGATIVE_CACHE_TTL * (2 ** (fails - 1)), self._NEGATIVE_CACHE_MAX_TTL)
             self._negative_cache[chat_id_key] = (time.time(), ttl)
-            logger.warning(
-                f"获取聊天实体超时: {chat_id}（连续第 {fails} 次），冷却 {ttl:.0f}s"
-            )
+            self._note_entity_timeout(chat_id, fails, ttl)
             return {}
         except Exception as e:
             # 分析错误类型
