@@ -43,6 +43,40 @@ def _loop_exc_signature(exception, message) -> str:
     return "NoException|%s" % (str(message or "")[:120])
 
 
+def _next_hop(node):
+    """沿「它在等谁」往下走一层。
+
+    只跟 `_fut_waiter` 是不够的 —— 线上实测任务链最深只有 3 层，但 cancel 递归了 990 层。
+    真相是 CPython 的 `_GatheringFuture.cancel()`：
+
+        for child in self._children:
+            if child.cancel(msg=msg):   # ← 递归入口
+
+    也就是 **asyncio.gather() 嵌套**：一个 gather 的某个 child 又是 gather，再是 gather……
+    这种父子关系在 `_children` 里，不在 `_fut_waiter` 上，所以必须两条边都走。
+    """
+    if node is None:
+        return None
+    waiter = getattr(node, "_fut_waiter", None)
+    if waiter is not None:
+        return waiter
+    children = getattr(node, "_children", None)
+    if children:
+        try:
+            return next(iter(children))
+        except StopIteration:
+            return None
+    return None
+
+
+def _chain_depth(node, max_depth: int = 2000) -> int:
+    depth = 0
+    while node is not None and depth < max_depth:
+        node = _next_hop(node)
+        depth += 1
+    return depth
+
+
 def _task_chain_labels(task, max_depth: int = 60):
     """沿 `_fut_waiter` 把一条「等谁」的链展开成可读标签。
 
@@ -66,7 +100,7 @@ def _task_chain_labels(task, max_depth: int = 60):
             labels.append("%s@%s" % (name, loc))
         else:
             labels.append("<无协程 %s>" % type(cur).__name__)
-        cur = getattr(cur, "_fut_waiter", None)
+        cur = _next_hop(cur)
         depth += 1
     return labels
 
@@ -86,11 +120,7 @@ def _dump_deepest_task_chains(loop, logger, top_n: int = 3, max_tasks: int = 300
 
     scored = []
     for task in tasks:
-        depth, cur = 0, task
-        while cur is not None and depth < 2000:
-            cur = getattr(cur, "_fut_waiter", None)
-            depth += 1
-        scored.append((depth, task))
+        scored.append((_chain_depth(task), task))
     scored.sort(key=lambda item: -item[0])
 
     logger.error("任务链诊断: 活跃任务 %d 个，最深 %d 层", len(tasks), scored[0][0])

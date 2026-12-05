@@ -126,7 +126,7 @@ def test_task_chain_labels_is_bounded():
 def test_dump_deepest_reports_the_worst_chain(monkeypatch):
     deep, shallow = _chain(30, "deep"), _chain(3, "shallow")
     monkeypatch.setattr(
-        entry.asyncio, "all_tasks", lambda loop=None: {deep, shallow}
+        entry.asyncio, "all_tasks", lambda loop=None: [deep, shallow]
     )
     logger = _logger()
     entry._dump_deepest_task_chains(object(), logger)
@@ -163,3 +163,33 @@ def test_dump_is_silent_without_loop():
     entry._dump_deepest_task_chains(None, logger)
     assert logger.error.call_count == 0
     assert logger.warning.call_count == 0
+
+
+def test_chain_follows_children_when_no_waiter():
+    """gather 嵌套的父子关系在 _children 上，不在 _fut_waiter 上。"""
+    leaf = SimpleNamespace(_fut_waiter=None, _children=None)
+    mid = SimpleNamespace(_fut_waiter=None, _children=[leaf])
+    root = SimpleNamespace(_fut_waiter=None, _children=[mid])
+
+    assert entry._chain_depth(root) == 3
+
+
+def test_chain_prefers_waiter_then_children():
+    nxt = SimpleNamespace(_fut_waiter=None, _children=None)
+    node = SimpleNamespace(_fut_waiter=nxt, _children=[object()])
+    assert entry._next_hop(node) is nxt, "有 _fut_waiter 时优先跟它"
+
+
+def test_dump_reports_deep_gather_nesting(monkeypatch):
+    """复现线上形态：任务链 _fut_waiter 只有 3 层，但 gather 嵌套 990 层。"""
+    deep = SimpleNamespace(_fut_waiter=None, _children=None)
+    for _ in range(50):
+        deep = SimpleNamespace(_fut_waiter=None, _children=[deep])
+    shallow_task = _chain(2)
+
+    monkeypatch.setattr(entry.asyncio, "all_tasks", lambda loop=None: [deep, shallow_task])
+    logger = _logger()
+    entry._dump_deepest_task_chains(object(), logger)
+
+    first = logger.error.call_args_list[0]
+    assert first.args[2] == 51, "应该报出 gather 嵌套的 51 层，而不是 task 的 2 层"
