@@ -225,6 +225,17 @@ logger = get_logger(__name__)
 
 async def main():
     """主入口函数"""
+    # --- 事件循环加固：把 asyncio 的递归取消改成迭代取消 ---
+    # 线上反复 RecursionError@asyncio/tasks.py:721（_GatheringFuture.cancel → child.cancel），
+    # 根因是嵌套 gather 的取消链深度≈树的深度，一撞上 1000 层递归上限就炸，
+    # 而且炸在 timeout 回调里（任务半死不活）。见 core/helpers/asyncio_cancel_guard.py。
+    try:
+        from core.helpers.asyncio_cancel_guard import install as _install_cancel_guard
+
+        _install_cancel_guard()
+    except Exception as _e:
+        logger.error("安装取消守卫失败（不影响启动）: %s", _e, exc_info=True)
+
     # --- 1. 升级后置处理 (关键插入点) ---
     # 在加载任何 ORM 模型或启动 Web 服务前执行
     # 确保数据库 Schema 与新代码匹配，并启动健康观察期

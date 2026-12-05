@@ -140,6 +140,7 @@ jobs:
             tests/unit/core/helpers/test_forward_recorder_stats.py \
             tests/unit/ui/test_no_unknown_panel.py \
             tests/unit/web/test_web_panel_contracts.py \
+            tests/unit/core/test_asyncio_cancel_guard.py \
             tests/unit/services/test_queue_channel_scope.py \
             tests/unit/services/test_session_history_backpressure.py \
             tests/unit/core/test_settings_batch_alias.py \
