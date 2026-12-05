@@ -30,11 +30,37 @@ async def get_current_user_profile(user = Depends(login_required)):
     })
 
 
+async def _login_counts() -> dict:
+    """按用户统计成功登录次数（audit_logs 一条 group by 查完，别 N+1）。
+
+    前端用户管理表读 `user.login_count` 渲染「登录 N 次」，后端从来没提供过这个字段，
+    所以那一行一直是「登录  次」（数字位空着）。
+    """
+    try:
+        from sqlalchemy import func, select
+
+        from models.user import AuditLog
+
+        repo = container.user_repo
+        async with repo.db.get_session() as session:
+            stmt = (
+                select(AuditLog.user_id, func.count())
+                .where(func.lower(AuditLog.action) == "login", AuditLog.status == "success")
+                .group_by(AuditLog.user_id)
+            )
+            rows = (await session.execute(stmt)).all()
+        return {uid: int(cnt) for uid, cnt in rows if uid is not None}
+    except Exception as e:
+        logger.warning(f"统计登录次数失败（面板将显示 0）: {e}")
+        return {}
+
+
 @router.get("", response_model=ResponseSchema)
 async def list_users(user = Depends(admin_required)):
     """获取所有用户列表"""
     try:
         users = await container.user_repo.get_all_users()
+        login_counts = await _login_counts()
         user_list = []
         for u in users:
             user_list.append({
@@ -46,6 +72,7 @@ async def list_users(user = Depends(admin_required)):
                 # 用户管理表格的「近期活动」列读 last_login；这里漏掉它，即使
                 # users.last_login 已经写进库，前端也只能显示「从未登录」。
                 'last_login': (u.last_login.isoformat() if hasattr(u.last_login, 'isoformat') else u.last_login),
+                'login_count': login_counts.get(u.id, 0),
             })
         return ResponseSchema(success=True, data=user_list)
     except Exception as e:

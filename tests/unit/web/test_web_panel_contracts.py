@@ -136,9 +136,15 @@ async def test_user_list_includes_last_login(monkeypatch):
     class FakeContainer:
         user_repo = Repo()
 
+    async def fake_login_counts():
+        return {1: 7}
+
     monkeypatch.setattr(user_router, "container", FakeContainer())
+    monkeypatch.setattr(user_router, "_login_counts", fake_login_counts)
 
     resp = await user_router.list_users(user=object())
     assert resp.success is True
     row = resp.data[0]
     assert row["last_login"] == "2026-12-05T02:02:27", f"实际: {row}"
+    # 前端模板「登录 {login_count} 次」，缺这个键就只剩「登录  次」
+    assert row["login_count"] == 7
