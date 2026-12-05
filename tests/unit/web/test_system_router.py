@@ -245,6 +245,36 @@ class TestBootGuard:
         assert resp.headers["cache-control"].endswith("immutable")
 
 
+class TestRouteOrder:
+    """SPA 兜底路由 `/{path:path}` 必须最后注册 —— 它会吞掉在它之后注册的一切。
+
+    线上实测（部署前）：/healthz、/readyz、/metrics、/rss 全部返回 index.html
+    （398 字节 text/html）。健康检查永远是 200 的「假健康」，Prometheus 抓不到指标。
+
+    断言的是**路由解析结果**，不走 TestClient —— app 上挂着 IP 白名单等中间件，
+    TestClient 从 127.0.0.1 发请求会直接 403，测不到路由本身。
+    """
+
+    def test_spa_catch_all_is_registered_last(self):
+        """校验源文件里的注册顺序（不依赖 FastAPI/Starlette 内部表示）。
+
+        FastAPI 按注册顺序匹配，`/{path:path}` 之后的显式路由永远匹配不到。
+        """
+        import pathlib
+        # 直接从仓库根定位源文件：不 import app，避免不同环境/版本差异
+        source_path = pathlib.Path(__file__).resolve().parents[3] / "web_admin" / "fastapi_app.py"
+        assert source_path.exists(), f"找不到 {source_path}"
+        source = source_path.read_text(encoding="utf-8")
+
+        spa_line = "app.include_router(spa_router)"
+        assert source.count(spa_line) == 1, "SPA 兜底只允许注册一次"
+        spa_pos = source.index(spa_line)
+
+        for marker in ('@app.get("/healthz")', '@app.get("/readyz")', 'app.mount("/metrics"'):
+            assert marker in source, f"找不到 {marker}"
+            assert source.index(marker) < spa_pos, f"{marker} 注册在 SPA 兜底之后，永远匹配不到"
+
+
 class TestUnknownSpaPath:
     """前端没有兜底路由 —— 未知路径会渲染成空白页。
 

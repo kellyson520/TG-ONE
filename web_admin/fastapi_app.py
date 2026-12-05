@@ -132,7 +132,7 @@ app.include_router(websocket_router)
 app.include_router(security_router)
 app.include_router(simulator_router)
 app.include_router(settings_router)
-app.include_router(spa_router) # Catch-all for SPA
+# 注意：SPA 的兜底路由 `/{path:path}` 必须最后注册 —— 见文件末尾处。
 
 # RSS 模块路由 (仅在启用时挂载)
 if settings.RSS_ENABLED:
@@ -305,6 +305,12 @@ if HAS_PROMETHEUS:
     app.mount("/metrics", metrics_app)
 else:
     logger.warning("Prometheus client not found, skipping /metrics endpoint")
+
+# SPA 兜底必须最后注册。
+# `/{path:path}` 会吞掉在它之后注册的所有路由：线上实测 /healthz、/readyz、/metrics、/rss
+# 全部返回 index.html（398 字节 text/html）—— 健康检查永远是 200 的「假健康」，
+# Prometheus 抓不到任何指标。把它放到所有显式路由和 mount 之后即可。
+app.include_router(spa_router)  # Catch-all for SPA (MUST be last)
 
 
 
