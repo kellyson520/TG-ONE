@@ -107,3 +107,8 @@ data.zip
 
 # 部署用打包文件（45MB），不入库
 tgone-*.tar.gz
+
+# JWT 签名密钥：仓库是 PUBLIC，绝不能入库（历史上已泄露一次，见 docs/main_merge_report.md）
+rss/secret.key
+data/rss/secret.key
+*.session
