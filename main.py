@@ -4,6 +4,7 @@ TG ONE Refactored Entry Point
 """
 import asyncio
 import os
+import threading
 import time
 import platform
 import signal
@@ -314,8 +315,14 @@ async def main():
         handle_signal()
             
     # 给优雅关闭一个总的硬超时 (40秒)，防止底层库死锁
+    # 独立线程兜底：uvicorn 的 lifespan 在多层 include_router 嵌套下关闭时会卡在
+    # "generator didn't stop after athrow()"，asyncio.wait_for 的取消也停不下来，
+    # 进程就永久留在 stopping（线上 2026-12-07 连续两次，只能人工 kill）。
+    # 线程不依赖事件循环，45 秒后无条件退出，保证任何 restart 都能回到 offline。
+    _shutdown_watchdog = threading.Timer(45.0, lambda: os._exit(lifecycle.exit_code or 0))
+    _shutdown_watchdog.daemon = True
+    _shutdown_watchdog.start()
     try:
-        # 给优雅关闭一个总的硬超时 (40秒)，防止底层库死锁
         await asyncio.wait_for(lifecycle.stop(), timeout=40.0)
     except asyncio.TimeoutError:
         logger.critical("🚨 [FATAL] 优雅关闭严重超时 (40s)，强行终止进程！")
