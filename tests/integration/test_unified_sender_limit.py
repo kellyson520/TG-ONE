@@ -38,7 +38,8 @@ async def test_unified_sender_text_flood_wait(mock_client):
     mock_client.send_message.side_effect = MockFloodWaitError(2)
     
     target_id = 991
-    start_time = time.time()
+    # 与 _flood_wait_until 同一时钟（单调）：墙钟 ~1.79e9 与单调钟 ~2.6e5 不可比
+    start_time = time.monotonic()
     
     # 第一次调用应抛出异常 (被 TelegramQueueService 转换为 FloodWaitException)
     with pytest.raises(FloodWaitException):

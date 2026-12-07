@@ -178,6 +178,98 @@ class Bootstrap:
         me_bot = await self.bot_client.get_me()
         logger.info(f'机器人客户端已启动: {me_bot.first_name} (@{me_bot.username})')
 
+        await self._warm_entity_cache()
+        await self._register_send_channels()
+
+    async def _preflight_bot_channel(self, sources) -> tuple:
+        """bot 通道放量前的体检：它到底能不能读源。
+
+        copyMessage / forwardMessages 都要求发送方**看得见源消息**：频道要管理员、
+        超级群要成员。看不见就注册，等于把一半流量送进 100% 失败。
+        """
+        if not sources:
+            return False, "SEND_CHANNEL_BOT_SOURCES 为空（bot 一条也不发）"
+        for src in sorted(sources):
+            try:
+                msgs = await self.bot_client.get_messages(int(src), limit=1)
+                if not msgs:
+                    return False, f"bot 读不到源 {src}（空结果）"
+            except Exception as e:
+                return False, f"bot 读源 {src} 失败: {type(e).__name__}: {e}"
+        return True, "ok"
+
+    async def _register_send_channels(self) -> None:
+        """注册额外发送通道（默认不注册任何额外通道 = 与历史行为一致）。"""
+        from services.send_channel import (
+            CHANNEL_BOT,
+            MODE_USER_ONLY,
+            SendChannel,
+            bot_source_whitelist,
+            channel_mode,
+            send_channels,
+            split_weights,
+        )
+
+        mode = channel_mode()
+        if mode == MODE_USER_ONLY:
+            # 启动早期 INFO 会被吞（实测），所以 print 到控制台
+            print("[CHANNEL] mode=user_only，单通道（未启用多通道）", flush=True)
+            return
+
+        sources = bot_source_whitelist()
+        ok, reason = await self._preflight_bot_channel(sources)
+        disable_on_error = bool(getattr(settings, "SEND_CHANNEL_BOT_DISABLE_ON_ERROR", True))
+        if not ok:
+            msg = "bot 通道 preflight 未通过: %s" % reason
+            print("[CHANNEL] " + msg, flush=True)
+            logger.error(msg)
+            if disable_on_error:
+                return
+
+        _, bot_weight = split_weights()
+        send_channels.register(
+            SendChannel(
+                name=CHANNEL_BOT,
+                client=self.bot_client,
+                weight=bot_weight or 1,
+                sources=frozenset(sources),
+            )
+        )
+        print(
+            "[CHANNEL] mode=%s 已注册 bot 通道 weight=%s sources=%d 个 -> %s"
+            % (mode, bot_weight or 1, len(sources), send_channels.describe()),
+            flush=True,
+        )
+
+    async def _warm_entity_cache(self) -> None:
+        """预热实体缓存：把会话列表拉一遍，补全 user/bot 的 access_hash。
+
+        Telethon 对「纯数字 chat_id」必须先有 access_hash 才能解析成 Peer，
+        否则抛 ValueError: Could not find the input entity。库里存着 bot 私聊或
+        用户私聊作为来源的任务（如「拼车小助手」这类 bot），重启后缓存是空的，
+        第一条任务必然撞这个错；拉一遍 dialogs 即可补齐（实测 get_input_entity
+        在拉 dialogs 前失败、之后成功）。
+        """
+        limit = int(getattr(settings, "ENTITY_CACHE_WARM_LIMIT", 0) or 0)
+        # 启动早期的 logger 还没提到 INFO（实测这段 INFO 会被丢掉），所以同时 print 到控制台
+        if limit <= 0:
+            print("[ENTITY] 实体缓存预热已关闭 (ENTITY_CACHE_WARM_LIMIT=0)", flush=True)
+            logger.info("实体缓存预热已关闭 (ENTITY_CACHE_WARM_LIMIT=0)")
+            return
+        try:
+            started = asyncio.get_running_loop().time()
+            count = 0
+            async for _ in self.user_client.iter_dialogs(limit=limit):
+                count += 1
+            elapsed = asyncio.get_running_loop().time() - started
+            msg = "实体缓存预热完成: %d 个会话，耗时 %.1fs" % (count, elapsed)
+            print("[ENTITY] " + msg, flush=True)
+            logger.info(msg)
+        except Exception as e:
+            # 预热失败不能阻断启动：运行时还有 queue_service 的按需补偿
+            print("[ENTITY] 实体缓存预热失败（不影响启动）: %s: %s" % (type(e).__name__, e), flush=True)
+            logger.warning("实体缓存预热失败（不影响启动）: %s: %s", type(e).__name__, e)
+
     async def _init_optimizations(self) -> None:
         # API 优化器
         try:
@@ -206,6 +298,17 @@ class Bootstrap:
              logger.info("事件驱动监控优化启用成功")
         except Exception as e:
              logger.error(f"事件驱动监控优化启用失败: {e}")
+
+        # 数据库索引优化
+        try:
+            from repositories.db_index_optimizer import db_optimizer
+            created = await asyncio.to_thread(db_optimizer.create_optimized_indexes)
+            if created:
+                logger.info(f"数据库索引优化完成，创建了 {len(created)} 个索引")
+            else:
+                logger.info("数据库索引已是最新")
+        except Exception as e:
+            logger.error(f"数据库索引优化失败: {e}")
 
     async def _setup_listeners(self) -> None:
         # 普通监听器
@@ -297,6 +400,23 @@ class Bootstrap:
             sleep_manager.start_monitor(),
             name="sleep_manager_monitor"
         )
+
+        # 启动数据库监控（性能监控面板的唯一真实数据源）
+        # 之前 start_database_monitoring() 全仓没有任何调用点 —— 于是
+        # db_monitor.metrics_history 永远是空的，面板只能显示 0 / 暂无数据。
+        # 这就是「黑箱」的来源：不是渲染错了，是根本没人采样。
+        try:
+            from repositories.db_monitor import start_database_monitoring
+
+            # 本方法是同步的（_start_auxiliary_services），和其它后台服务一样走
+            # exception_handler.create_task，异常不会把引导流程带崩。
+            exception_handler.create_task(
+                start_database_monitoring(),
+                name="database_monitoring"
+            )
+            logger.info("数据库监控已启动（采样间隔 60s）")
+        except Exception as e:
+            logger.error(f"启动数据库监控失败: {e}", exc_info=True)
         
         # [Integration] 绑定休眠策略与墓碑机制
         # 当进入休眠时 -> 冻结状态释放内存
@@ -354,6 +474,12 @@ class Bootstrap:
                 guard_service.stop_guards()
             update_service.stop()
             sleep_manager.stop()
+            try:
+                from repositories.db_monitor import stop_database_monitoring
+
+                await stop_database_monitoring()
+            except Exception as e:
+                logger.warning(f"停止数据库监控失败: {e}")
             await task_status_sink.stop()
             await asyncio.sleep(0.1)
             

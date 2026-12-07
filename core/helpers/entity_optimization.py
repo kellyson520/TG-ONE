@@ -182,8 +182,8 @@ class EntityResolver:
                 return {"error": f"无法解析聊天实体: {chat_id}"}
 
             # 使用API优化器获取统计信息
-            mod = __import__('services.network.api_optimization', fromlist=['get_api_optimizer'])
-            api_optimizer = mod.get_api_optimizer()
+            from services.network.api_optimization import get_api_optimizer
+            api_optimizer = get_api_optimizer()
 
             chat_info = {
                 "entity": entity,
@@ -263,10 +263,13 @@ class OptimizedChatFinder:
             # 使用安全的对话获取方法
             from core.helpers.dialog_helper import safe_iter_dialogs
 
+            # 显式持有生成器并保证关闭：`async for ... break` 不会立刻关闭 async generator，
+            # 挂起的生成器会一直攥着内部的连接/定时器资源（线上踩过 RecursionError）。
+            dialog_gen = safe_iter_dialogs(
+                self.client, limit=limit * 2, max_retries=2, timeout=20.0
+            )
             try:
-                async for dialog in safe_iter_dialogs(
-                    self.client, limit=limit * 2, max_retries=2, timeout=20.0
-                ):
+                async for dialog in dialog_gen:
                     if len(matches) >= limit:
                         break
 
@@ -288,8 +291,10 @@ class OptimizedChatFinder:
                             }
                         )
             except Exception as e:
+                # 返回已找到的匹配项，即使发生了错误（保持原有语义）
                 logger.error(f"搜索对话时发生错误: {e}")
-                # 返回已找到的匹配项，即使发生了错误
+            finally:
+                await dialog_gen.aclose()
 
             # 按匹配度排序
             matches.sort(key=lambda x: x["match_score"], reverse=True)

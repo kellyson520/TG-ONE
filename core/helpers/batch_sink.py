@@ -210,17 +210,24 @@ class TaskStatusSink:
                             for cmd in failed_commands
                         ]
                         # [FIX] 原来是「每条一次 execute」：一批最多 500 条失败，
-                        # 等于同一事务里 500 次往返，长写事务把 WAL 和连接池一起拖住
+                        # 等于同一事务里 500 次往返，长写事务会把 WAL 和连接池一起拖住
                         # （审查 #9）。改成 executemany，一条语句带一组参数。
                         # 两个坑：① ORM 实体 + 参数列表会走「按主键批量更新」，
-                        # 要求每行带 PK → 必须用 Core 表对象；
-                        # ② executemany 不允许 expanding/literal 参数 → IN (...) 要拆成
-                        # 等值 OR，.values() 里的字面量也要全部 bindparam。
+                        # 要求每个 dict 带 PK，否则报 No primary key value supplied
+                        # → 必须用 Core 表对象；
+                        # ② executemany 不允许 expanding/literal 参数：IN (...) 会生成
+                        # expanding 参数（InvalidRequestError），要拆成等值 OR；
+                        # .values() 里的字面量也要全部 bindparam。
                         _t = TaskQueue.__table__
                         result = await session.execute(
                             _t.update()
                             .where(_t.c.id == bindparam("b_id"))
+                            # IN (...) 会生成 expanding 参数，和 executemany 冲突
+                            # （InvalidRequestError: 'expanding' not supported）。
+                            # 拆成两个等值条件的 OR，executemany 就能走。
                             .where(or_(_t.c.status == 'running', _t.c.status == 'pending'))
+                            # 全部走 bindparam：executemany 下不允许混入字面量
+                            # （否则 SQLAlchemy 要求 literal_execute，直接 InvalidRequestError）
                             .values(
                                 status=bindparam("b_status"),
                                 error_message=bindparam("b_err"),

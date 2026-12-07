@@ -8,8 +8,54 @@ from typing import Dict, Any, List, Optional, Union
 from services.network.bot_heartbeat import get_heartbeat
 from services.dedup.engine import smart_deduplicator
 from core.helpers.realtime_stats import realtime_stats_cache
+from core.cache.ttl_memo import memoized
 
 logger = logging.getLogger(__name__)
+
+
+def _stats_ttl() -> float:
+    """面板聚合结果的缓存秒数（.env 的 PANEL_STATS_CACHE_TTL，默认 5 秒）。
+
+    面板每 3-5 秒轮询一次 /api/system/stats 等接口。原来每次都重新算一遍
+    （线上实测 1.55s/次，其中 ~1.37s 是服务端），其中 get_performance_metrics
+    甚至传 force_refresh=True 绕过了 120 秒缓存。5 秒 TTL 让「每次刷新都重算」
+    变成「每 5 秒算一次」，代价是 CPU/内存数字最多滞后 5 秒。
+    """
+    try:
+        from core.config import settings as _settings
+        return float(getattr(_settings, "PANEL_STATS_CACHE_TTL", 5) or 5)
+    except Exception:
+        return 5.0
+
+
+STATS_TTL_SECONDS = _stats_ttl()
+
+
+def _as_number(value, default: float = 0.0) -> float:
+    """把「可能是 None / 字符串 / 空」的统计值安全转成数字。
+
+    线上教训（2026-12-05）：
+        Export logs to CSV failed: unsupported operand type(s) for /: 'NoneType' and 'int'
+
+    `dict.get(k, 0)` 只在**键不存在**时给默认值；键存在但值是 None 时原样返回 None。
+    rule_logs.processing_time 允许为空（被过滤/未处理完的记录），于是
+    `log.get('processing_time', 0) / 1000` 直接把整个导出打成 TypeError。
+    """
+    if value is None:
+        return default
+    if isinstance(value, bool):  # bool 是 int 的子类，别让 True 变成 1.0
+        return float(value)
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        logger.debug("统计值无法转数字，按 %s 处理: %r", default, value)
+        return default
+
+
+def _format_latency_ms(value) -> str:
+    """毫秒 → '0.123s'，容忍 None / 脏值。CSV 导出用时延格式化统一走这里。"""
+    return f"{_as_number(value) / 1000:.3f}s"
+
 
 class AnalyticsService:
     """
@@ -56,8 +102,9 @@ class AnalyticsService:
             logger.error(f"获取数据目录大小失败: {e}")
             return 0.0
 
+    @memoized(ttl=STATS_TTL_SECONDS)
     async def get_analytics_overview(self) -> Dict[str, Any]:
-        """获取系统统计总览"""
+        """获取系统统计总览（带 TTL 记忆：面板每次刷新都要它，重算是纯浪费）"""
         try:
             # 1. 获取规则统计
             rule_stats = await self.container.task_repo.get_rule_stats()
@@ -116,8 +163,8 @@ class AnalyticsService:
                 'data_size_mb': system_status.get('system_resources', {}).get('total_size_mb', 0.0),
                 'saved_traffic_bytes': (fs.get('today') or {}).get('saved_traffic_bytes', 0) if isinstance(fs, dict) else 0,
                 'trend': {
-                    'text': '📈 稳步增长' if forward_stats.get('total_forwards', 0) > yesterday_total else '⏸️ 待机中',
-                    'percentage': round((forward_stats.get('total_forwards', 0) - yesterday_total) / yesterday_total * 100, 1) if yesterday_total > 0 else 0
+                    'text': '📈 稳步增长' if _as_number(forward_stats.get('total_forwards')) > _as_number(yesterday_total) else '⏸️ 待机中',
+                    'percentage': round((_as_number(forward_stats.get('total_forwards')) - _as_number(yesterday_total)) / _as_number(yesterday_total) * 100, 1) if _as_number(yesterday_total) > 0 else 0
                 },
                 'hourly': [{'hour': k, 'count': v} for k, v in detailed.get('time_analysis', {}).get('hourly_today', {}).items()]
             }
@@ -155,6 +202,22 @@ class AnalyticsService:
             # 数据大小
             total_size_mb = await self.get_data_size_mb()
             
+            # 存储观测：真实数字 + 失败原因，绝不返回 Unknown（线上长期显示「存储占用: Unknown」）
+            storage: Dict[str, Any] = {}
+            try:
+                from services.storage_stats import format_storage_summary, get_storage_snapshot
+
+                storage = await get_storage_snapshot()
+                storage["summary"] = format_storage_summary(storage)
+            except Exception as e:
+                logger.error(f"存储统计失败: {e}", exc_info=True)
+                storage = {
+                    "summary": f"读取失败: {type(e).__name__}",
+                    "errors": [str(e)],
+                    "data_mb": None,
+                    "db_mb": None,
+                }
+
             system_resources = {
                 "cpu_percent": psutil.cpu_percent(interval=0.1),
                 "memory_percent": psutil.virtual_memory().percent,
@@ -204,6 +267,10 @@ class AnalyticsService:
             # 5. 组装返回数据 (对齐 MainMenuRenderer.render_system_hub)
             return {
                 "system_resources": system_resources,
+                # 面板渲染直接用这两个键：storage_summary 永远是一句人话（含失败原因），
+                # storage 是原始数字，方便以后做趋势/告警。
+                "storage_summary": storage.get("summary", ""),
+                "storage": storage,
                 "config_status": {
                     "forward_rules": forward_rules_status,
                     "smart_dedup": smart_dedup_status,
@@ -227,6 +294,7 @@ class AnalyticsService:
                 "overall_status": "unknown"
             }
 
+    @memoized(ttl=STATS_TTL_SECONDS)
     async def get_performance_metrics(self) -> Dict[str, Any]:
         """获取性能指标和资源占用 (真实数据库统计)"""
         try:
@@ -356,6 +424,7 @@ class AnalyticsService:
             logger.error(f"get_daily_summary 失败 for {date_str}: {e}")
             return {'total_forwards': 0, 'error_count': 0, 'chats': {}, 'active_chats': 0, 'date': date_str}
 
+    @memoized(ttl=STATS_TTL_SECONDS)
     async def get_detailed_stats(self, days: int = 1) -> Dict[str, Any]:
         """获取详细的分时段/分频道统计 (跨热冷查询)"""
         try:
@@ -667,6 +736,7 @@ class AnalyticsService:
                 'summary': {'total_forwards': 0, 'total_errors': 0}
             }
 
+    @memoized(ttl=STATS_TTL_SECONDS)
     async def search_records(self, query: str, limit: int = 50) -> Dict[str, Any]:
         """搜索转发记录 (支持跨热冷查询)"""
         try:
@@ -801,7 +871,7 @@ class AnalyticsService:
                         log.get('rule_id'),
                         log.get('message_type'),
                         log.get('action'),
-                        f"{log.get('processing_time', 0)/1000:.3f}s",
+                        _format_latency_ms(log.get('processing_time')),
                         (log.get('message_text') or '')[:200]
                     ])
             

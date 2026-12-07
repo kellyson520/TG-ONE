@@ -89,7 +89,7 @@ jobs:
   unit:
     name: Unit and Fast Checks
     runs-on: ubuntu-latest
-    timeout-minutes: 25
+    timeout-minutes: 45
     needs:
       - compile
       - critical-lint
@@ -125,12 +125,39 @@ jobs:
             tests/unit/services/test_system_guard_service.py \
             tests/unit/core/helpers/test_resource_gate.py \
             tests/unit/handlers/commands/test_hotword_commands.py \
+            tests/unit/handlers/test_bot_handler_dispatch.py \
             tests/unit/handlers/button/strategies/test_hotword_strategy.py \
+            tests/unit/web/test_system_router.py \
+            tests/unit/web/test_websocket_router.py \
+            tests/unit/utils/test_api_optimization.py \
             tests/unit/middlewares/test_sender.py \
+            tests/unit/middlewares/test_sender_batch.py \
+            tests/unit/middlewares/test_sender_channel_dispatch.py \
+            tests/unit/services/test_queue_service_batch.py \
+            tests/unit/services/test_queue_service_entity_recovery.py \
+            tests/unit/services/test_send_channel.py \
+            tests/unit/test_loop_exception_handler.py \
+            tests/unit/services/test_none_stat_regressions.py \
+            tests/unit/core/helpers/test_dialog_timeout_trap.py \
+            tests/unit/handlers/test_menu_controller_contract.py \
+            tests/unit/core/helpers/test_forward_recorder_stats.py \
+            tests/unit/core/test_sqlite_plan.py \
+            tests/unit/core/test_memory_info.py \
+            tests/unit/core/test_db_factory_pragma_order.py \
+            tests/unit/core/test_ttl_memo.py \
+            tests/unit/ui/test_no_unknown_panel.py \
+            tests/unit/web/test_web_panel_contracts.py \
+            tests/unit/core/test_asyncio_cancel_guard.py \
+            tests/unit/listeners/test_service_fixes.py \
+            tests/unit/services/test_queue_channel_scope.py \
+            tests/unit/services/test_session_history_backpressure.py \
+            tests/unit/core/test_settings_batch_alias.py \
             tests/unit/services/test_smart_buffer.py \
             tests/unit/services/test_forward_log_writer.py \
+            tests/unit/services/test_dedup_scan_perf.py \
             tests/unit/services/test_queue_service_cache_limits.py \
             tests/unit/core/test_logging_optim.py \
+            tests/unit/core/test_pipeline_error_logging.py \
             tests/unit/core/cache/test_unified_cache_memory_release.py \
             tests/unit/scheduler/test_db_archive_job_gate.py \
             tests/unit/repositories/test_archive_manager.py \
@@ -142,7 +169,9 @@ jobs:
             -m "not stress and not slow" \
             --strict-markers \
             --maxfail=1 \
-            --tb=short --durations=20
+            --tb=short --durations=20 \
+            --timeout=180 --timeout-method=thread \
+            -n auto --dist loadscope
       - name: Run regression smoke tests
         run: |
           python -m pytest \

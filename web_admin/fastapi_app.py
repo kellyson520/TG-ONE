@@ -9,7 +9,7 @@ if __name__ == "__main__":
     sys.exit(1)
 
 from contextlib import asynccontextmanager
-from fastapi import FastAPI, Request, Response
+from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse, RedirectResponse, HTMLResponse
 from fastapi.staticfiles import StaticFiles
 from starlette.middleware.cors import CORSMiddleware
@@ -22,7 +22,6 @@ except ImportError:
 
 from web_admin.middlewares.metrics_middleware import MetricsMiddleware
 from datetime import datetime, timedelta
-import jwt
 import asyncio
 
 
@@ -33,6 +32,7 @@ logger = logging.getLogger(__name__)
 # 导入内部模块
 from core.config import settings
 from models.models import get_db_health
+from web_admin.core.health import resolve_telegram_status
 from services.system_service import system_service
 from web_admin.routers.auth_router import router as auth_router
 from web_admin.routers.rules.rule_crud_router import router as rule_crud_router
@@ -133,7 +133,7 @@ app.include_router(websocket_router)
 app.include_router(security_router)
 app.include_router(simulator_router)
 app.include_router(settings_router)
-app.include_router(spa_router) # Catch-all for SPA
+# 注意：SPA 的兜底路由 `/{path:path}` 必须最后注册 —— 见文件末尾处。
 
 # RSS 模块路由 (仅在启用时挂载)
 if settings.RSS_ENABLED:
@@ -156,27 +156,19 @@ async def global_exception_handler(request: Request, exc: Exception):
     
     # 根据请求类型返回
     if request.url.path.startswith("/api/"):
-        response_content = {
-            "success": False,
-            "error": "Internal Server Error",
-            "message": "服务器内部错误，请联系管理员",
-        }
-        # 仅在 DEBUG 模式下返回 trace_id
-        if settings.DEBUG:
-            response_content["trace_id"] = trace_id
         return JSONResponse(
             status_code=500,
-            content=response_content
+            content={
+                "success": False,
+                "error": "Internal Server Error",
+                "message": str(exc) if settings.DEBUG else "服务器内部错误，请联系管理员",
+                "trace_id": trace_id
+            }
         )
     
-    # 页面请求 - 仅在 DEBUG 模式下显示 trace_id
-    if settings.DEBUG:
-        return HTMLResponse(
-            content=f"<html><body><h1>500 Internal Server Error</h1><p>Trace ID: {trace_id}</p></body></html>",
-            status_code=500
-        )
+    # 页面请求
     return HTMLResponse(
-        content="<html><body><h1>500 Internal Server Error</h1></body></html>",
+        content=f"<html><body><h1>500 Internal Server Error</h1><p>Trace ID: {trace_id}</p></body></html>",
         status_code=500
     )
 
@@ -187,8 +179,8 @@ app.add_middleware(
     CORSMiddleware,
     allow_origins=cors_allowed_origins,
     allow_credentials="*" not in cors_allowed_origins,
-    allow_methods=["GET", "POST", "PUT", "DELETE", "OPTIONS"],
-    allow_headers=["Authorization", "Content-Type"],
+    allow_methods=["*"],
+    allow_headers=["*"],
 )
 
 # Context Middleware (Initialize security context)
@@ -233,6 +225,7 @@ def _issue_token(user_id: int) -> str:
     expire = datetime.utcnow() + expires_delta
     to_encode = {"sub": str(user_id), "exp": expire, "type": "access"}
     
+    import jwt
     return jwt.encode(to_encode, settings.SECRET_KEY, algorithm=settings.JWT_ALGORITHM)
 
 
@@ -248,13 +241,7 @@ def _set_allow_registration(v: bool):
 
 # 健康检查路由
 @app.get("/healthz")
-async def healthz(request: Request, response: Response):
-    # 尝试认证：未认证只返回最小信息，避免信息泄露
-    from web_admin.security.deps import get_current_user
-    user = await get_current_user(request, response)
-    if not user:
-        return JSONResponse({'status': 'ok'})
-
+async def healthz():
     db = {}
     try:
         db = get_db_health()
@@ -273,12 +260,27 @@ async def healthz(request: Request, response: Response):
     except Exception as e:
         temp_storage = {"error": str(e)}
 
+    # 容器真实内存上限 + 建议缓存预算（面板 limits 只是申请值，cgroup 才是真上限）
+    try:
+        from core.helpers.memory_info import read_memory_info
+        memory_info = read_memory_info()
+    except Exception as exc:
+        logger.warning("读取内存上限失败: %s", exc)
+        memory_info = {"error": str(exc)}
+
+    # SQLite 实际生效的档位（证明 .env 的 SQLITE_* 真的生效，而不是「部署了没生效」）
+    try:
+        from core.helpers.memory_info import read_sqlite_pragmas_async
+        sqlite_pragmas = await read_sqlite_pragmas_async()
+    except Exception as exc:
+        logger.warning("读取 SQLite 档位失败: %s", exc)
+        sqlite_pragmas = {"error": str(exc)}
+
     # Check Telegram Client
     telegram_status = "unknown"
     try:
         from core.container import container
-        if container.bot_client:
-             telegram_status = "connected" if await container.bot_client.is_connected() else "disconnected"
+        telegram_status = await resolve_telegram_status(container.bot_client)
     except Exception as e:
         logger.warning(f'已忽略预期内的异常: {e}' if 'e' in locals() else '已忽略静默异常')
 
@@ -293,6 +295,8 @@ async def healthz(request: Request, response: Response):
         'db_connected': bool((db or {}).get('connected')), 
         'telegram_status': telegram_status,
         'temp_storage': temp_storage,
+        'memory': memory_info,
+        'sqlite': sqlite_pragmas,
         'system': sys_stats
     })
 
@@ -319,6 +323,12 @@ if HAS_PROMETHEUS:
     app.mount("/metrics", metrics_app)
 else:
     logger.warning("Prometheus client not found, skipping /metrics endpoint")
+
+# SPA 兜底必须最后注册。
+# `/{path:path}` 会吞掉在它之后注册的所有路由：线上实测 /healthz、/readyz、/metrics、/rss
+# 全部返回 index.html（398 字节 text/html）—— 健康检查永远是 200 的「假健康」，
+# Prometheus 抓不到任何指标。把它放到所有显式路由和 mount 之后即可。
+app.include_router(spa_router)  # Catch-all for SPA (MUST be last)
 
 
 

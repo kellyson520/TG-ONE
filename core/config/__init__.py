@@ -1,4 +1,4 @@
-from pydantic import Field, field_validator
+from pydantic import AliasChoices, Field, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 from functools import lru_cache
 from typing import Optional, List, Any, Union
@@ -29,27 +29,6 @@ def _load_rss_secret_key() -> Optional[str]:
         # 即使读取失败也不要让程序崩溃，记录警告即可
         logger.warning(f"尝试读取 RSS 密钥文件失败: {e}")
     return rss_key
-
-# 从文件加载JWT密钥的辅助函数（持久化，重启后不变）
-def _load_secret_key() -> str:
-    """从文件加载JWT密钥，不存在则生成并持久化"""
-    try:
-        base_dir = Path(__file__).resolve().parent.parent.parent
-        key_file = base_dir / "data" / ".secret_key"
-        if key_file.exists():
-            content = key_file.read_text(encoding='utf-8').strip()
-            if content:
-                return content
-        # Generate new key and persist
-        new_key = secrets.token_hex(32)
-        key_file.parent.mkdir(parents=True, exist_ok=True)
-        key_file.write_text(new_key, encoding='utf-8')
-        key_file.chmod(0o600)
-        logger.info("Generated and persisted new SECRET_KEY")
-        return new_key
-    except Exception as e:
-        logger.warning(f"Failed to load/persist SECRET_KEY: {e}, using ephemeral key")
-        return secrets.token_hex(32)
 
 class Settings(BaseSettings):
     """应用配置类，使用Pydantic v2实现类型安全的配置管理"""
@@ -171,11 +150,36 @@ class Settings(BaseSettings):
         default_factory=lambda: f"sqlite+aiosqlite:///{(Path(__file__).resolve().parent.parent.parent / 'data' / 'db' / 'hotwords.db').as_posix()}",
         description="热词数据库连接URL"
     )
+    # === SQLite 内存档位（按库文件大小自动规划，见 core/helpers/sqlite_plan.py）===
+    SQLITE_CACHE_FRACTION: float = Field(
+        default=0.25,
+        description="SQLite 页缓存占库文件大小的比例（夹在 8MB~CACHE_MAX 之间）"
+    )
+    SQLITE_CACHE_MAX_MB: int = Field(
+        default=64,
+        description="单个连接页缓存上限（MB）"
+    )
+    SQLITE_MMAP_MAX_MB: int = Field(
+        default=256,
+        description="单个连接 mmap 上限（MB），mmap 页在进程内共享，成本低于同尺寸页缓存"
+    )
+    SQLITE_TEMP_STORE: str = Field(
+        default="MEMORY",
+        description="临时表落点：MEMORY / FILE"
+    )
+    PANEL_STATS_CACHE_TTL: float = Field(
+        default=5.0,
+        description="面板聚合接口（/api/system/stats 等）结果的缓存秒数，用内存换 CPU"
+    )
+    SQLITE_RAM_BUDGET_MB: int = Field(
+        default=0,
+        description="SQLite 总内存预算（MB，0 = 不按预算回压）；设了之后按 池大小 均分页缓存"
+    )
 
     # === Web Admin Defaults ===
     WEB_ADMIN_USERNAME: Optional[str] = Field(default=None)
     WEB_ADMIN_PASSWORD: Optional[str] = Field(default=None)
-    COOKIE_SECURE: bool = Field(default=True)
+    COOKIE_SECURE: bool = Field(default=False)
     ALLOW_REGISTRATION: bool = Field(
         default=False, 
         description="是否允许 Web 用户注册"
@@ -225,10 +229,67 @@ class Settings(BaseSettings):
     
     ENABLE_KEYWORD_SEARCH_API: bool = Field(default=True)
     ENABLE_MEDIA_INFO_OPTIMIZATION: bool = Field(default=True)
-    ENABLE_BATCH_FORWARD_API: bool = Field(default=True)
-    
+    ENABLE_BATCH_FORWARD_API: bool = Field(
+        default=True,
+        validation_alias=AliasChoices("ENABLE_BATCH_FORWARD_API", "FORWARD_ENABLE_BATCH_API"),
+        description=(
+            "转发批量 API 开关。规范键 ENABLE_BATCH_FORWARD_API；"
+            "兼容历史键 FORWARD_ENABLE_BATCH_API（线上 .env 曾用此键，早期被 extra='ignore' 静默丢弃）"
+        ),
+    )
+
+    ENTITY_CACHE_WARM_LIMIT: int = Field(
+        default=500,
+        description=(
+            "启动时预热实体缓存的会话条数（0=关闭）。Telethon 解析纯数字 chat_id 需要 access_hash，"
+            "重启后缓存为空时，源自 bot/用户私聊的任务会撞 ValueError: Could not find the input entity"
+        ),
+    )
+    SEND_CHANNEL_MODE: str = Field(
+        default="user_only",
+        validation_alias=AliasChoices("SEND_CHANNEL_MODE", "FORWARD_CHANNEL_MODE"),
+        description=(
+            "发送通道模式：user_only（默认，单通道，与历史行为一致）| split（多通道按权重分流）"
+            "| bot_only（只用 bot 发，排障用）。多通道只影响「用哪个客户端发」，不改去重/记账语义"
+        ),
+    )
+    SEND_CHANNEL_SPLIT_WEIGHTS: str = Field(
+        default="2:3",
+        description="split 模式下 user:bot 的权重（如 '2:3'）。bot=0 等价于 user_only",
+    )
+    SEND_CHANNEL_BOT_SOURCES: str = Field(
+        default="",
+        description=(
+            "允许 bot 通道负责的源 chat_id 逗号白名单；空 = bot 一条也不发。"
+            "bot 只能转发它看得见的源（频道需管理员、群需成员），这是首放量的安全闸"
+        ),
+    )
+    SEND_CHANNEL_FAILOVER: bool = Field(
+        default=False,
+        description=(
+            "通道主备切换：仅在「请求未发出」的 FloodWait/403 上切一次（切前先落 send_channel），"
+            "超时/瞬态错误不切 —— 否则就是重复消息工厂"
+        ),
+    )
+    SEND_CHANNEL_BOT_DISABLE_ON_ERROR: bool = Field(
+        default=True,
+        description="bot 通道 preflight（能读源、能写目标）失败时不注册该通道，避免 100% 失败",
+    )
+
+    ENTITY_RECOVERY_COOLDOWN_S: int = Field(
+        default=60,
+        description="运行期实体缺失时，两次「拉 dialogs 补缓存」之间的最小间隔秒数（防抖，避免被坏 chat_id 拖死）",
+    )
+
     FORWARD_MAX_BATCH_SIZE: int = Field(default=50)
     FORWARD_MIN_BATCH_SIZE: int = Field(default=2)
+    FORWARD_BATCH_CHUNK_SIZE: int = Field(
+        default=50,
+        description=(
+            "单次 ForwardMessagesRequest 携带的 id 数。Telegram 硬上限 100（超出整批 400、一条都不发），"
+            "工程上限建议 ≤50：失败代价减半，消息预算不变"
+        ),
+    )
     
     MEDIA_SAMPLE_SIZE: int = Field(default=1024)
     ENABLE_MEDIA_CACHE: bool = Field(default=True)
@@ -257,7 +318,10 @@ class Settings(BaseSettings):
     )
     SMART_BUFFER_MAX_BATCH: int = Field(
         default=10,
-        description="单次聚合消息最大数量 (通常 10 为 Telegram 媒体组上限)"
+        description=(
+            "单次聚合消息最大数量。语义是「一次 ForwardMessagesRequest 的 id 数上限」（硬顶 100），"
+            "媒体组完整性由 sender 侧 album 合并保证，不靠这个旋钮"
+        )
     )
 
     # === 流量控制与节流 ===
@@ -267,7 +331,7 @@ class Settings(BaseSettings):
     FORWARD_PACING_JITTER: float = Field(default=0.2)
     
     # === 监控与健康检查 ===
-    HEALTH_HOST: str = Field(default="127.0.0.1")
+    HEALTH_HOST: str = Field(default="0.0.0.0")
     HEALTH_PORT: int = Field(default=9000)
     
     # === 联网更新配置 ===
@@ -345,6 +409,23 @@ class Settings(BaseSettings):
     HISTORY_POWER_SAVE: bool = Field(default=False)
     HISTORY_SMART_ADAPT: bool = Field(default=True)
     HISTORY_QUEUE_SIZE: int = Field(default=500)
+
+    # 历史回溯的背压闸门（原先硬编码在 services/session_history.py 里：1000/100/0.8/0.5）。
+    # 口径：max_pending 是 task_queue 里 status='pending' 的**任务行数**，而历史任务是
+    # 一条消息一行，所以它等价于「允许多少条消息在途」，与 SMART_BUFFER_MAX_BATCH（每批条数）
+    # 是两条正交的闸门。
+    HISTORY_BACKPRESSURE_MAX_PENDING: int = Field(
+        default=1000, description="历史任务允许的在途 pending 条数上限（越大灌得越猛）"
+    )
+    HISTORY_BACKPRESSURE_CHECK_INTERVAL: int = Field(
+        default=100, description="每处理 N 条检查一次 pending 水位（1 表示每条都查）"
+    )
+    HISTORY_BACKPRESSURE_PAUSE_THRESHOLD: float = Field(
+        default=0.8, description="pending 达到 max_pending 的该比例时暂停灌入"
+    )
+    HISTORY_BACKPRESSURE_RESUME_THRESHOLD: float = Field(
+        default=0.5, description="pending 回落到该比例以下时恢复灌入"
+    )
     
     # === 用户与备份配置 ===
     USER_ID: Optional[int] = Field(default=None)
@@ -579,7 +660,7 @@ class Settings(BaseSettings):
         description="是否启用Web服务"
     )
     WEB_HOST: str = Field(
-        default="127.0.0.1",
+        default="0.0.0.0",
         description="Web服务监听地址"
     )
     WEB_PORT: int = Field(
@@ -742,18 +823,10 @@ class Settings(BaseSettings):
     
     # === Security / JWT Config ===
     SECRET_KEY: str = Field(
-        default_factory=_load_secret_key,
-        description="JWT 密钥（持久化到 data/.secret_key，重启后不变）"
+        default_factory=lambda: secrets.token_hex(32),
+        description="JWT 密钥"
     )
     JWT_ALGORITHM: str = Field(default="HS256")
-
-    @field_validator("JWT_ALGORITHM")
-    @classmethod
-    def validate_jwt_algorithm(cls, v):
-        allowed = {"HS256", "HS384", "HS512"}
-        if v not in allowed:
-            raise ValueError(f"JWT_ALGORITHM must be one of {allowed}")
-        return v
     ACCESS_TOKEN_EXPIRE_MINUTES: int = Field(default=30)
     REFRESH_TOKEN_EXPIRE_DAYS: int = Field(default=7)
     MAX_ACTIVE_SESSIONS: int = Field(
@@ -818,6 +891,7 @@ class Settings(BaseSettings):
         env_file=".env",
         env_file_encoding="utf-8",
         case_sensitive=True,
+        populate_by_name=True,
         extra="ignore",
         frozen=False,  # 允许在运行时修改配置
         title="应用配置",
@@ -862,6 +936,64 @@ class Settings(BaseSettings):
     def ensure_absolute_path(cls, v: Path) -> Path:
         """确保所有路径都是绝对路径"""
         return v.resolve()
+
+    @field_validator(
+        "SMART_BUFFER_MAX_BATCH",
+        "FORWARD_BATCH_CHUNK_SIZE",
+        mode="after",
+    )
+    @classmethod
+    def clamp_batch_sizes(cls, v: int, info) -> int:
+        """批大小必须落在 1..100：0 会造成永不发车/ZeroDivision，>100 会被 Telegram 整批 400。
+
+        收身而不是抛错 —— 启动期 ValidationError 比「配置写错但仍能跑」危害大得多。
+        """
+        try:
+            n = int(v)
+        except (TypeError, ValueError):
+            n = 10
+        if n < 1:
+            logger.warning(f"{info.field_name}={v} 非法（<1），收敛为 1")
+            return 1
+        if n > 100:
+            logger.warning(f"{info.field_name}={v} 超过 Telegram 单请求 100 id 上限，收敛为 100")
+            return 100
+        return n
+
+    @field_validator(
+        "HISTORY_BACKPRESSURE_MAX_PENDING",
+        "HISTORY_BACKPRESSURE_CHECK_INTERVAL",
+        mode="after",
+    )
+    @classmethod
+    def floor_positive_ints(cls, v: int, info) -> int:
+        """背压的两个整数参数必须有地板：check_interval=0 会让 `% 0` 直接 ZeroDivisionError。"""
+        try:
+            n = int(v)
+        except (TypeError, ValueError):
+            return 1
+        if n < 1:
+            logger.warning(f"{info.field_name}={v} 非法（<1），收敛为 1")
+            return 1
+        return n
+
+    @field_validator(
+        "HISTORY_BACKPRESSURE_PAUSE_THRESHOLD",
+        "HISTORY_BACKPRESSURE_RESUME_THRESHOLD",
+        mode="after",
+    )
+    @classmethod
+    def normalize_thresholds(cls, v: float) -> float:
+        """阈值收敛到 (0, 1]。resume >= pause 的组合在 BackpressureController 里会算出负等待。"""
+        try:
+            f = float(v)
+        except (TypeError, ValueError):
+            return 0.5
+        if f <= 0:
+            return 0.1
+        if f > 1:
+            return 1.0
+        return f
 
     @field_validator("ARCHIVE_ROOT", "BLOOM_ROOT", mode="after")
     @classmethod

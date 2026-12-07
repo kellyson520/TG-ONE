@@ -17,16 +17,63 @@ from enums.enums import ForwardMode
 logger = logging.getLogger(__name__)
 
 class RuleCRUDService:
-    @property
-    def container(self):
-        from core.container import container
-        return container
+    def __init__(self):
+        self._db = None
+        self._rule_repo = None
+        self._bus = None
+
+    def set_db(self, db):
+        """注入数据库依赖 (由 Container 调用，打破循环依赖)"""
+        self._db = db
+
+    def set_rule_repo(self, rule_repo):
+        """注入规则仓储"""
+        self._rule_repo = rule_repo
+
+    def set_bus(self, bus):
+        """注入事件总线"""
+        self._bus = bus
+    def _ensure_deps(self) -> None:
+        """懒注入兜底：从 Container 补齐 _db / _rule_repo。
+
+        为什么必须有这一层：本类是**模块级单例**（facade 底部 `rule_management_service =
+        RuleManagementService()`），依赖是 Container 的 property 里懒注入的（`set_db` /
+        `set_rule_repo`）。只要有代码在 Container 被首次访问**之前**直接
+        `from services.rule.facade import rule_management_service` 调用，self._rule_repo
+        就是 None —— 线上表现就是这一条：
+
+            AttributeError: 'NoneType' object has no attribute 'get_by_id'
+
+        （被 @handle_errors 接住，前端只看到"规则不存在"，真正的接线错误被静默吞掉。）
+
+        这里是「补齐」而不是「防御性 getattr(None)」：能补就补，补不到就抛出带上下文的
+        错误，绝不再让 None 参与调用。
+        """
+        if self._db is not None and self._rule_repo is not None:
+            return
+        try:
+            from core.container import get_container
+            container = get_container()
+        except Exception as e:  # pragma: no cover - 容器不可用属于启动期故障
+            raise RuntimeError(
+                "RuleCRUDService 依赖未注入且无法从 Container 补齐: %s" % e
+            ) from e
+
+        if self._db is None:
+            self._db = container.db
+        if self._rule_repo is None:
+            self._rule_repo = container.rule_repo
+        if self._rule_repo is None:  # pragma: no cover
+            raise RuntimeError("RuleCRUDService 拿不到 rule_repo（Container 未提供）")
+
+
     
     @handle_errors(default_return={'rules': [], 'total': 0, 'page': 0, 'page_size': 10})
     @log_execution()
     async def get_rule_list(self, page: int = 0, page_size: int = 10, search_query: str = None) -> Dict[str, Any]:
         """获取规则列表 (Updated to use standard Repo or direct DTO construction)"""
-        async with self.container.db.get_session() as session:
+        self._ensure_deps()
+        async with self._db.get_session() as session:
             # Note: Repository get_all is strict pagination, but search query is complex dynamic.
             # For now, we keep manual construction but align output format.
             stmt = select(ForwardRule).options(
@@ -95,8 +142,9 @@ class RuleCRUDService:
     @handle_errors(default_return={'success': False, 'error': 'Rule not found'})
     async def get_rule_detail(self, rule_id: int) -> Dict[str, Any]:
         """获取规则详情"""
+        self._ensure_deps()
         # Delegate to Repository for fetch
-        rule_dto = await self.container.rule_repo.get_by_id(rule_id)
+        rule_dto = await self._rule_repo.get_by_id(rule_id)
         
         if not rule_dto:
              return {'success': False, 'error': '规则不存在'}
@@ -171,16 +219,17 @@ class RuleCRUDService:
 
     @handle_errors(default_return={'success': False, 'error': 'Rule creation failed'})
     async def create_rule(self, source_chat_id: str, target_chat_id: str, **settings) -> Dict[str, Any]:
+        self._ensure_deps()
         """创建新规则"""
         # Logic remains largely same but ensures cleanup
         # This writes to DB, so Repo should handle validation
     
         try:
-            async with self.container.db.get_session() as session:
+            async with self._db.get_session() as session:
                 # 验证源聊天和目标聊天是否存在
                 # Use Repo find_chat
-                source_chat_dto = await self.container.rule_repo.find_chat(source_chat_id)
-                target_chat_dto = await self.container.rule_repo.find_chat(target_chat_id)
+                source_chat_dto = await self._rule_repo.find_chat(source_chat_id)
+                target_chat_dto = await self._rule_repo.find_chat(target_chat_id)
                 
                 if not source_chat_dto:
                     return {'success': False, 'error': f'源聊天 {source_chat_id} 不存在'}
@@ -210,11 +259,11 @@ class RuleCRUDService:
                 await session.refresh(new_rule)
                 
                 # Invalidate Caches
-                self.container.rule_repo.clear_cache(int(source_chat_dto.telegram_chat_id))
-                self.container.rule_repo.clear_cache(int(target_chat_dto.telegram_chat_id))
+                self._rule_repo.clear_cache(int(source_chat_dto.telegram_chat_id))
+                self._rule_repo.clear_cache(int(target_chat_dto.telegram_chat_id))
                 
                 # [QoS Fix] 发送更新事件
-                await self.container.bus.publish("RULE_UPDATED", {"rule_id": new_rule.id, "action": "create"})
+                await self._bus.publish("RULE_UPDATED", {"rule_id": new_rule.id, "action": "create"})
                 
                 return {'success': True, 'rule_id': new_rule.id}
 
@@ -224,7 +273,8 @@ class RuleCRUDService:
 
     @handle_errors(default_return={'success': False, 'error': 'Rule update failed'})
     async def update_rule(self, rule_id: int, **settings) -> Dict[str, Any]:
-        async with self.container.db.get_session() as session:
+        self._ensure_deps()
+        async with self._db.get_session() as session:
             stmt = select(ForwardRule).options(
                 selectinload(ForwardRule.source_chat),
                 selectinload(ForwardRule.target_chat)
@@ -251,17 +301,18 @@ class RuleCRUDService:
             
             # Cache Invalidation
             if source_id: 
-                self.container.rule_repo.clear_cache(source_id)
-            if target_id: self.container.rule_repo.clear_cache(target_id)
+                self._rule_repo.clear_cache(source_id)
+            if target_id: self._rule_repo.clear_cache(target_id)
             
             # [QoS Fix] 发送更新事件，触发监听器刷新优先级映射
-            await self.container.bus.publish("RULE_UPDATED", {"rule_id": rule_id, "action": "update"})
+            await self._bus.publish("RULE_UPDATED", {"rule_id": rule_id, "action": "update"})
             
             return {'success': True, 'rule_id': rule_id, 'source_chat_id': source_id, 'target_chat_id': target_id}
 
     @handle_errors(default_return={'success': False, 'error': 'Rule deletion failed'})
     async def delete_rule(self, rule_id: int) -> Dict[str, Any]:
-         async with self.container.db.get_session() as session:
+        self._ensure_deps()
+        async with self._db.get_session() as session:
             stmt = select(ForwardRule).options(
                 selectinload(ForwardRule.source_chat),
                 selectinload(ForwardRule.target_chat)
@@ -277,10 +328,10 @@ class RuleCRUDService:
             await session.delete(rule)
             await session.commit()
             
-            if source_id: self.container.rule_repo.clear_cache(source_id)
-            if target_id: self.container.rule_repo.clear_cache(target_id)
+            if source_id: self._rule_repo.clear_cache(source_id)
+            if target_id: self._rule_repo.clear_cache(target_id)
             
             # [QoS Fix] 发送更新事件
-            await self.container.bus.publish("RULE_UPDATED", {"rule_id": rule_id, "action": "delete"})
+            await self._bus.publish("RULE_UPDATED", {"rule_id": rule_id, "action": "delete"})
             
             return {'success': True, 'message': 'Deleted successfully', 'source_chat_id': source_id, 'target_chat_id': target_id}

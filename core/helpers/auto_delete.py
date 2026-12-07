@@ -54,8 +54,7 @@ async def reply_and_delete(event: Any, text: str, delete_after_seconds: Optional
     # 使用新的任务管理器安排删除任务
     if deletion_timeout != -1:
         try:
-            mod = __import__('services.task_service', fromlist=['message_task_manager'])
-            message_task_manager = mod.message_task_manager
+            from services.task_service import message_task_manager
 
             await message_task_manager.schedule_delete(message, deletion_timeout)
         except ImportError:
@@ -72,8 +71,18 @@ async def respond_and_delete(event: Any, text: str, delete_after_seconds: Option
         event: Telethon事件对象
         text: 要发送的文本
         delete_after_seconds: 多少秒后删除消息，None使用默认值，0表示立即删除，-1表示不删除
+        delete_delay: delete_after_seconds 的历史别名（线上调用方大量在用）
         **kwargs: 传递给respond方法的其他参数
     """
+    # [FIX] 调用方习惯写 delete_delay=15，但 Telethon 的 message.respond/send_message
+    # 并不接受这个关键字，会直接抛 TypeError:
+    #   MessageMethods.send_message() got an unexpected keyword argument 'delete_delay'
+    # 这里统一收口成 delete_after_seconds，无论调用方用哪个名字都不会漏到 Telethon。
+    if delete_after_seconds is None and 'delete_delay' in kwargs:
+        delete_after_seconds = kwargs.pop('delete_delay')
+    else:
+        kwargs.pop('delete_delay', None)
+
     # 如果没有指定删除时间，使用环境变量中的默认值
     deletion_timeout: Union[int, float]
     if delete_after_seconds is None:
@@ -87,8 +96,7 @@ async def respond_and_delete(event: Any, text: str, delete_after_seconds: Option
     # 使用新的任务管理器安排删除任务
     if deletion_timeout != -1:
         try:
-            mod = __import__('services.task_service', fromlist=['message_task_manager'])
-            message_task_manager = mod.message_task_manager
+            from services.task_service import message_task_manager
 
             await message_task_manager.schedule_delete(message, deletion_timeout)
         except ImportError:
@@ -108,8 +116,15 @@ async def send_message_and_delete(
         entity: 聊天对象或ID
         text: 要发送的文本
         delete_after_seconds: 多少秒后删除消息，None使用默认值，0表示立即删除，-1表示不删除
+        delete_delay: delete_after_seconds 的历史别名
         **kwargs: 传递给send_message方法的其他参数
     """
+    # [FIX] 同上：delete_delay 是本地别名，不能漏给 Telethon
+    if delete_after_seconds is None and 'delete_delay' in kwargs:
+        delete_after_seconds = kwargs.pop('delete_delay')
+    else:
+        kwargs.pop('delete_delay', None)
+
     # 如果没有指定删除时间，使用环境变量中的默认值
     deletion_timeout: Union[int, float]
     if delete_after_seconds is None:
@@ -123,8 +138,7 @@ async def send_message_and_delete(
     # 使用新的任务管理器安排删除任务
     if deletion_timeout != -1:
         try:
-            mod = __import__('services.task_service', fromlist=['message_task_manager'])
-            message_task_manager = mod.message_task_manager
+            from services.task_service import message_task_manager
 
             await message_task_manager.schedule_delete(message, deletion_timeout)
         except ImportError:
@@ -152,8 +166,7 @@ async def async_delete_user_message(client: Any, chat_id: Union[int, str], messa
 
     # 使用新的任务管理器安排删除任务
     try:
-        mod = __import__('services.task_service', fromlist=['message_task_manager'])
-        message_task_manager = mod.message_task_manager
+        from services.task_service import message_task_manager
 
         # 使用持久化删除任务方案
         await message_task_manager.schedule_delete(

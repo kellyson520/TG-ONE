@@ -65,7 +65,7 @@ async def test_sender_text_message(mock_client, mock_message, mock_rule):
     # 注入 metadata
     ctx.metadata['modified_text'] = "Modified Content"
     
-    await middleware._execute_send(ctx, mock_rule, [100], [ctx])
+    await middleware._execute_send(mock_rule, [ctx])
     
     # 验证 send_message 或 forward 被调用
     mock_client.send_message.assert_called_once()
@@ -93,7 +93,7 @@ async def test_sender_media_message(mock_client, mock_message, mock_rule):
     middleware = SenderMiddleware(mock_bus)
     next_call = AsyncMock()
     
-    await middleware._execute_send(ctx, mock_rule, [100], [ctx])
+    await middleware._execute_send(mock_rule, [ctx])
     
     # 验证 send_file 被调用，且携带 caption 参数
     mock_client.send_file.assert_called_once()
@@ -124,7 +124,7 @@ async def test_sender_with_buttons(mock_client, mock_message, mock_rule):
     middleware = SenderMiddleware(mock_bus)
     next_call = AsyncMock()
     
-    await middleware._execute_send(ctx, mock_rule, [100], [ctx])
+    await middleware._execute_send(mock_rule, [ctx])
     
     # 应该被调用两次：一次 send_file (媒体组), 一次 send_message (按钮)
     assert mock_client.send_file.called
@@ -151,10 +151,15 @@ async def test_execute_send_re_raises_transient_error_after_failed_event(mock_cl
     mock_bus = AsyncMock()
     middleware = SenderMiddleware(mock_bus)
 
-    with patch("core.helpers.smart_retry.retry_manager.execute", side_effect=TransientError("temporary network error")):
-        with pytest.raises(TransientError):
-            await middleware._execute_send(ctx, mock_rule, [100], [ctx])
+    async def fake_push(rule_id, target_id, context, send_callback):
+        await send_callback([context])
 
+    with patch("middlewares.sender.smart_buffer.push", side_effect=fake_push), \
+         patch("core.helpers.smart_retry.retry_manager.execute", side_effect=TransientError("temporary network error")):
+        with pytest.raises(TransientError):
+            await middleware._push_rule_to_buffer(ctx, mock_rule)
+
+    assert mock_rule.id in ctx.failed_rules
     assert any(
         call.args[0] == "FORWARD_FAILED"
         for call in mock_bus.publish.call_args_list
@@ -177,9 +182,13 @@ async def test_execute_send_wraps_retryable_timeout_as_transient(mock_client, mo
     mock_bus = AsyncMock()
     middleware = SenderMiddleware(mock_bus)
 
-    with patch("core.helpers.smart_retry.retry_manager.execute", side_effect=TimeoutError("send timed out")):
+    async def fake_push(rule_id, target_id, context, send_callback):
+        await send_callback([context])
+
+    with patch("middlewares.sender.smart_buffer.push", side_effect=fake_push), \
+         patch("core.helpers.smart_retry.retry_manager.execute", side_effect=TimeoutError("send timed out")):
         with pytest.raises(TransientError) as exc_info:
-            await middleware._execute_send(ctx, mock_rule, [100], [ctx])
+            await middleware._push_rule_to_buffer(ctx, mock_rule)
 
     assert isinstance(exc_info.value.__cause__, TimeoutError)
     assert any(
@@ -235,7 +244,8 @@ async def test_process_enqueues_multiple_rules_concurrently(mock_client, mock_me
     first_can_finish = asyncio.Event()
     second_entered = asyncio.Event()
 
-    async def fake_push(rule_id, target_id, context, send_callback):
+    async def fake_push(rule_id, target_id, context, send_callback, **kwargs):
+        context.metadata[f'_send_outcome_{rule_id}'] = {'ok': True}
         if rule_id == mock_rule.id:
             first_entered.set()
             await first_can_finish.wait()

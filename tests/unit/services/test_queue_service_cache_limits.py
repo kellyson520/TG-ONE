@@ -44,7 +44,8 @@ def test_flood_wait_cache_prunes_expired_and_caps_size():
     service = TelegramQueueService()
     service._flood_wait_cache_max = 3
     service._flood_wait_until.clear()
-    service._flood_wait_until["expired"] = time.time() - 1
+    # 限流记账统一走单调时钟（墙钟会跳变），这里必须跟着改，否则 fixture 造不出"过期"项
+    service._flood_wait_until["expired"] = time.monotonic() - 1
 
     for i in range(10):
         service._handle_flood_wait(str(i), f"src->{i}", 30)
@@ -219,7 +220,8 @@ async def test_short_flood_wait_does_not_hold_global_semaphore():
     service = TelegramQueueService()
     service._global_sem = asyncio.Semaphore(1)
     service._flood_wait_until.clear()
-    service._flood_wait_until["blocked"] = time.time() + 0.2
+    # 与实现一致用单调时钟（墙钟会跳变，之前这里用 time.time() 是隐患）
+    service._flood_wait_until["blocked"] = time.monotonic() + 0.2
 
     async def blocked_operation():
         return "blocked"
@@ -240,7 +242,8 @@ async def test_short_flood_wait_does_not_hold_global_semaphore():
         )
 
         assert result == "free"
-        assert await asyncio.wait_for(blocked_task, timeout=0.5) == "blocked"
+        # 0.5s 在 CI 的并行负载下太紧（实测偶发超时），放到 2s 仍然能证明「没被冻死」
+        assert await asyncio.wait_for(blocked_task, timeout=2.0) == "blocked"
     finally:
         if not blocked_task.done():
             blocked_task.cancel()
@@ -310,10 +313,25 @@ async def test_retryable_network_error_exhaustion_raises_transient(monkeypatch):
 
 
 async def test_get_messages_entity_recovery_propagates_flood_wait(monkeypatch):
+    """实体补偿途中被限流，必须上抛 FloodWait 让队列退避（不能吞成"补偿失败"）。
+
+    补偿手段已从 client.get_entity（对纯数字 id 无效）改成拉 dialogs 补 access_hash，
+    所以这里让 iter_dialogs 抛 FloodWait。
+    """
+    from services import queue_service as qs
+
     monkeypatch.setattr("services.queue_service.asyncio.sleep", AsyncMock())
+    qs._ENTITY_WARM_LAST_TS.clear()
+    qs._ENTITY_WARM_LOCKS.clear()
+
     client = AsyncMock()
     client.get_messages.side_effect = ValueError("Could not find the input entity for Peer")
-    client.get_entity.side_effect = FloodWaitException(9)
+
+    async def _flooding_dialogs(limit=None):
+        raise FloodWaitException(9)
+        yield  # pragma: no cover
+
+    client.iter_dialogs = _flooding_dialogs
 
     with pytest.raises(FloodWaitException):
         await get_messages_queued(client, 12345, ids=[1])

@@ -673,6 +673,55 @@ async def create_sync_rule_buttons(rule_id, page=0, session=None):
     return buttons
 
 
+async def create_copy_rule_buttons(rule_id, page=0, session=None):
+    """复制规则的目标规则选择按钮（分页）。
+
+    线上 controllers/domain/rule_controller.py:167 里是
+        from handlers.button.button_helpers import create_copy_rule_buttons
+    但这个函数历史上从来没实现过 —— 点「复制规则」按钮必抛 ImportError，
+    用户看到的是"操作失败"。这里补上实现，按钮 callback 格式必须与
+    other_callback.callback_perform_copy_rule / callback_copy_rule 对齐：
+        目标规则：perform_copy_rule:<source_id>:<target_id>
+        翻页：    copy_rule:<source_id>:<page>
+    """
+    rule_id = int(rule_id)
+    page = max(0, int(page or 0))
+    buttons = []
+    try:
+        rules = await container.rule_query_service.get_all_rules()
+    except Exception as e:
+        buttons.append([Button.inline("❌ 读取规则列表失败", "noop")])
+        buttons.append([Button.inline("👈 返回", f"rule_settings:{rule_id}"),
+                        Button.inline("❌ 关闭", "close_settings")])
+        return buttons
+
+    others = [r for r in rules if int(getattr(r, "id", 0)) != rule_id]
+    if not others:
+        buttons.append([Button.inline("❌ 没有可复制的目标规则", "noop")])
+        buttons.append([Button.inline("👈 返回", f"rule_settings:{rule_id}"),
+                        Button.inline("❌ 关闭", "close_settings")])
+        return buttons
+
+    per_page = RULES_PER_PAGE
+    start = page * per_page
+    chunk = others[start:start + per_page]
+    for r in chunk:
+        src = getattr(getattr(r, "source_chat", None), "name", "?")
+        dst = getattr(getattr(r, "target_chat", None), "name", "?")
+        buttons.append([Button.inline(f"ID:{r.id} | {src} -> {dst}",
+                                      f"perform_copy_rule:{rule_id}:{r.id}")])
+
+    nav = []
+    if page > 0:
+        nav.append(Button.inline("⬅️", f"copy_rule:{rule_id}:{page - 1}"))
+    if start + per_page < len(others):
+        nav.append(Button.inline("➡️", f"copy_rule:{rule_id}:{page + 1}"))
+    if nav:
+        buttons.append(nav)
+    buttons.append([Button.inline("👈 取消返回", f"rule_settings:{rule_id}")])
+    return buttons
+
+
 async def create_push_settings_buttons(rule_id, page=0, session=None):
     """创建推送设置按钮菜单，支持分页
 

@@ -213,3 +213,67 @@ class TestBroadcastHelpers:
             assert call_args[0][0]["type"] == "system_event"
             assert call_args[0][0]["event"] == "restart"
             assert call_args[1]["topic"] == "system"
+
+
+class TestDeadClientHandling:
+    """死连接不能被反复广播 —— 线上出现过一秒十几条「广播失败 [client_x]: 」。
+
+    根因：`WebSocketDisconnect` 的 str() 是空串，日志里什么信息都没有；而且同一轮
+    并发广播会对同一个死连接各报一次，既不摘除也不去重，app.log 被瞬间刷爆。
+    """
+
+    @pytest.fixture
+    def manager(self):
+        from web_admin.routers.websocket_router import ConnectionManager
+        return ConnectionManager()
+
+    @pytest.mark.asyncio
+    async def test_dead_client_is_removed_and_logged_once(self, manager):
+        from fastapi import WebSocketDisconnect
+
+        dead = AsyncMock()
+        dead.send_json = AsyncMock(side_effect=WebSocketDisconnect())
+        manager.active_connections["dead-1"] = dead
+
+        with patch("web_admin.routers.websocket_router.logger") as log:
+            await manager._immediate_broadcast({"type": "stats_update"})
+            await manager._immediate_broadcast({"type": "stats_update"})
+
+        assert "dead-1" not in manager.active_connections, "死连接必须被摘除"
+        warnings = [c for c in log.warning.call_args_list]
+        assert len(warnings) == 1, "只允许报一次"
+        assert "WebSocketDisconnect" in str(warnings[0]), "日志必须带异常类型，否则等于没信息"
+        assert manager._stats["dead_clients"] == 0, "摘除后计数要归零"
+
+    @pytest.mark.asyncio
+    async def test_healthy_client_still_receives_after_a_dead_one(self, manager):
+        from fastapi import WebSocketDisconnect
+
+        dead = AsyncMock()
+        dead.send_json = AsyncMock(side_effect=WebSocketDisconnect())
+        alive = AsyncMock()
+        alive.send_json = AsyncMock()
+        manager.active_connections["dead-2"] = dead
+        manager.active_connections["alive-1"] = alive
+
+        await manager._immediate_broadcast({"type": "stats_update"})
+
+        alive.send_json.assert_called_once()
+        assert "alive-1" in manager.active_connections
+
+    @pytest.mark.asyncio
+    async def test_disconnect_is_idempotent(self, manager):
+        ws = AsyncMock()
+        ws.send_json = AsyncMock()
+        await manager.connect(ws, "c-1")
+
+        with patch("web_admin.routers.websocket_router.logger") as log:
+            await manager.disconnect("c-1")
+            await manager.disconnect("c-1")
+
+        assert "c-1" not in manager.active_connections
+        assert log.info.call_count == 1, "重复断开不该再刷一条 info"
+
+    @pytest.mark.asyncio
+    async def test_send_personal_to_unknown_client_is_silent(self, manager):
+        await manager.send_personal("ghost", {"type": "x"})  # 不抛异常即可

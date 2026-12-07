@@ -4,6 +4,7 @@ TG ONE Refactored Entry Point
 """
 import asyncio
 import os
+import threading
 import time
 import platform
 import signal
@@ -23,6 +24,172 @@ try:
     os.environ.setdefault("TMPDIR", _DATA_TEMP)
 except Exception:  # 目录不可写时不要拦住启动，交给 SQLite 自己报错
     pass
+
+# 事件循环异常处理器重入标志（模块级，handler 内用 global 访问）
+_HANDLER_BUSY = False
+
+# 事件循环未处理异常的计数与「首次带堆栈」记录。
+# 线上实测：同一个 RecursionError 会在几分钟内成对重复出现十几次，每次都打整段 context
+# 只能看到 `<Timeout [active] when=...>` 这种句柄 repr，看不到真正抛出点。
+# 所以：每种异常签名只在第一次打完整堆栈（exc_info），之后降级成计数，避免刷屏又保住证据。
+_LOOP_EXC_COUNTS: dict = {}
+_LOOP_EXC_FULL_LOGGED: set = set()
+_LOOP_EXC_WARN_LIMIT = 5
+
+
+def _loop_exc_signature(exception, message) -> str:
+    """异常签名：类型 + 摘要。用于把「同一个坑」归并成一条，而不是每次新开一条。"""
+    if exception is not None:
+        return "%s|%s" % (type(exception).__name__, str(exception)[:120])
+    return "NoException|%s" % (str(message or "")[:120])
+
+
+def _next_hop(node):
+    """沿「它在等谁」往下走一层。
+
+    只跟 `_fut_waiter` 是不够的 —— 线上实测任务链最深只有 3 层，但 cancel 递归了 990 层。
+    真相是 CPython 的 `_GatheringFuture.cancel()`：
+
+        for child in self._children:
+            if child.cancel(msg=msg):   # ← 递归入口
+
+    也就是 **asyncio.gather() 嵌套**：一个 gather 的某个 child 又是 gather，再是 gather……
+    这种父子关系在 `_children` 里，不在 `_fut_waiter` 上，所以必须两条边都走。
+    """
+    if node is None:
+        return None
+    waiter = getattr(node, "_fut_waiter", None)
+    if waiter is not None:
+        return waiter
+    children = getattr(node, "_children", None)
+    if children:
+        try:
+            return next(iter(children))
+        except StopIteration:
+            return None
+    return None
+
+
+def _chain_depth(node, max_depth: int = 2000, max_nodes: int = 20000) -> int:
+    """整棵「等待树」的最大深度（不是只看第一个孩子）。
+
+    线上教训：gather 的 _children 有多个，deep 分支往往不在第一个，只看第一支会
+    低估 —— 曾经报「最深 4 层」，但取消链实际递归了 990 层。
+    """
+    if node is None:
+        return 0
+    seen = set()
+    best = 0
+    stack = [(node, 1)]
+    visited = 0
+    while stack and visited < max_nodes:
+        cur, depth = stack.pop()
+        visited += 1
+        if depth > best:
+            best = depth
+        if best >= max_depth:
+            return best
+        key = id(cur)
+        if key in seen:
+            continue
+        seen.add(key)
+        nxt = getattr(cur, "_fut_waiter", None)
+        if nxt is not None:
+            stack.append((nxt, depth + 1))
+        children = getattr(cur, "_children", None)
+        if children:
+            try:
+                for child in children:
+                    stack.append((child, depth + 1))
+            except TypeError:
+                pass
+    return best
+
+
+def _task_chain_labels(task, max_depth: int = 60):
+    """沿 `_fut_waiter` 把一条「等谁」的链展开成可读标签。
+
+    RecursionError 的堆栈只告诉我们 `Timeout._on_timeout → task.cancel()` 递归 990 层，
+    看不到是谁把任务套了 990 层。这个函数就是用来点亮那条链的。
+    """
+    labels = []
+    cur = task
+    depth = 0
+    while cur is not None and depth < max_depth:
+        try:
+            coro = cur.get_coro() if hasattr(cur, "get_coro") else None
+        except Exception:
+            coro = None
+        if coro is not None:
+            name = getattr(coro, "__qualname__", None) or type(coro).__name__
+            code = getattr(coro, "cr_code", None)
+            loc = "-"
+            if code is not None:
+                loc = "%s:%s" % (str(code.co_filename).rsplit("/", 1)[-1], code.co_firstlineno)
+            labels.append("%s@%s" % (name, loc))
+        else:
+            labels.append("<无协程 %s>" % type(cur).__name__)
+        cur = _next_hop(cur)
+        depth += 1
+    return labels
+
+
+def _dump_deepest_task_chains(loop, logger, top_n: int = 3, max_tasks: int = 300) -> None:
+    """打印最深的几条 await 链。只在 RecursionError 首次记录时调用。"""
+    if loop is None:  # 拿不到 loop 就安静退出，不要给异常处理器加噪音
+        return
+    try:
+        tasks = list(asyncio.all_tasks(loop))[:max_tasks]
+    except Exception as e:
+        logger.warning("任务链诊断失败（拿不到任务列表）: %r", e)
+        return
+    if not tasks:
+        logger.warning("任务链诊断: 没有可枚举的活跃任务")
+        return
+
+    scored = []
+    for task in tasks:
+        scored.append((_chain_depth(task), task))
+    scored.sort(key=lambda item: -item[0])
+
+    logger.error("任务链诊断: 活跃任务 %d 个，最深 %d 层", len(tasks), scored[0][0])
+    for depth, task in scored[:top_n]:
+        chain = _task_chain_labels(task)
+        logger.error("  深度=%d: %s", depth, " -> ".join(chain))
+
+
+def _record_loop_exception(logger, context, loop=None) -> None:
+    """记录一次事件循环未处理异常（首个带堆栈，后续只计数）。
+
+    单独成函数是为了能单测 —— 这段代码在 `if __name__ == '__main__'` 块里时完全无法验证。
+    """
+    message = context.get("message")
+    exception = context.get("exception")
+    signature = _loop_exc_signature(exception, message)
+
+    seen = _LOOP_EXC_COUNTS.get(signature, 0) + 1
+    _LOOP_EXC_COUNTS[signature] = seen
+    brief = str(message or "")[:300]
+
+    if signature not in _LOOP_EXC_FULL_LOGGED:
+        _LOOP_EXC_FULL_LOGGED.add(signature)
+        exc_info = None
+        if exception is not None:
+            exc_info = (type(exception), exception, exception.__traceback__)
+        logger.error(
+            "事件循环未处理异常(首次记录，含堆栈): %s | 句柄=%s", signature, brief, exc_info=exc_info,
+        )
+        # 递归类异常只靠堆栈看不出「谁套了谁」（堆栈里全是同一行重复 990 次），
+        # 这里补一次任务链快照。
+        if isinstance(exception, RecursionError):
+            _dump_deepest_task_chains(loop, logger)
+    elif seen <= _LOOP_EXC_WARN_LIMIT:
+        logger.warning("事件循环未处理异常(重复 #%d): %s | 句柄=%s", seen, signature, brief)
+    else:
+        logger.debug("事件循环未处理异常(累计 %d 次): %s", seen, signature)
+
+
+
 
 
 
@@ -59,6 +226,17 @@ logger = get_logger(__name__)
 
 async def main():
     """主入口函数"""
+    # --- 事件循环加固：把 asyncio 的递归取消改成迭代取消 ---
+    # 线上反复 RecursionError@asyncio/tasks.py:721（_GatheringFuture.cancel → child.cancel），
+    # 根因是嵌套 gather 的取消链深度≈树的深度，一撞上 1000 层递归上限就炸，
+    # 而且炸在 timeout 回调里（任务半死不活）。见 core/helpers/asyncio_cancel_guard.py。
+    try:
+        from core.helpers.asyncio_cancel_guard import install as _install_cancel_guard
+
+        _install_cancel_guard()
+    except Exception as _e:
+        logger.error("安装取消守卫失败（不影响启动）: %s", _e, exc_info=True)
+
     # --- 1. 升级后置处理 (关键插入点) ---
     # 在加载任何 ORM 模型或启动 Web 服务前执行
     # 确保数据库 Schema 与新代码匹配，并启动健康观察期
@@ -99,6 +277,17 @@ async def main():
         # 注意：lifecycle.start() 内部在捕获严重异常时已调用过 stop()，此处不再重复调用
         sys.exit(1)
         
+    # --- 数据库性能监控（性能监控面板的唯一真实数据源）---
+    # bootstrap 里的启动点在生产上没生效（日志无任何 aux 服务记录），这里兜底再启一次：
+    # 幂等实现（_monitoring_task 已存在直接 return），重复调用无害。
+    try:
+        from repositories.db_monitor import start_database_monitoring
+
+        await start_database_monitoring()
+        logger.info("[DBMON] 数据库监控已启动(interval=60s) pid=%s", os.getpid())
+    except Exception as e:
+        logger.error("[DBMON] 启动数据库监控失败: %s", e, exc_info=True)
+
     # 4. 保持运行
     logger.info(f"系统主循环已启动 (PID: {os.getpid()}) - 按 Ctrl+C 停止")
     
@@ -126,8 +315,14 @@ async def main():
         handle_signal()
             
     # 给优雅关闭一个总的硬超时 (40秒)，防止底层库死锁
+    # 独立线程兜底：uvicorn 的 lifespan 在多层 include_router 嵌套下关闭时会卡在
+    # "generator didn't stop after athrow()"，asyncio.wait_for 的取消也停不下来，
+    # 进程就永久留在 stopping（线上 2026-12-07 连续两次，只能人工 kill）。
+    # 线程不依赖事件循环，45 秒后无条件退出，保证任何 restart 都能回到 offline。
+    _shutdown_watchdog = threading.Timer(45.0, lambda: os._exit(lifecycle.exit_code or 0))
+    _shutdown_watchdog.daemon = True
+    _shutdown_watchdog.start()
     try:
-        # 给优雅关闭一个总的硬超时 (40秒)，防止底层库死锁
         await asyncio.wait_for(lifecycle.stop(), timeout=40.0)
     except asyncio.TimeoutError:
         logger.critical("🚨 [FATAL] 优雅关闭严重超时 (40s)，强行终止进程！")
@@ -152,6 +347,8 @@ if __name__ == '__main__':
     # [FIX] 处理器自己会 log，而 log 会触发 log_push 推送，推送失败又回到这个处理器
     # —— log -> push -> error -> handler -> log 无限递归，实机上是 RecursionError。
     # 用一个模块级重入标志掐断这条路。
+    # （旧补丁在模块作用域写 `nonlocal _handler_busy`，Python 直接 SyntaxError，
+    #   所以那条补丁从来没生效过；现在统一用模块级 global `_HANDLER_BUSY`。）
     def _loop_exception_handler(loop, context):
         global _HANDLER_BUSY
         if _HANDLER_BUSY:
@@ -179,7 +376,11 @@ if __name__ == '__main__':
                 return
 
             try:
-                logger.error(f"事件循环未处理异常: {str(context)[:800]}")
+                # [FIX] 原来是 f"...{str(context)[:800]}" —— 只有句柄 repr，没有堆栈。
+                # 线上 12 次 RecursionError 全靠这句日志，等于什么都没记下来。
+                # 交给 _record_loop_exception：首见带堆栈 + 任务链快照，之后同类只计数，
+                # 日志量不会因为刷屏反过来把事件循环再压死。
+                _record_loop_exception(logger, context, loop=loop)
             except Exception:
                 pass
         finally:

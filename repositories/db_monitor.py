@@ -63,7 +63,38 @@ class QueryProfiler:
         self.query_stats = defaultdict(
             lambda: {"count": 0, "total_time": 0, "avg_time": 0}
         )
+        # 读写分类计数：面板上的「读写配比」以前是个永远不存在的字段（一直显示 N/A），
+        # 现在真的在这里数出来。
+        self.read_count = 0
+        self.write_count = 0
         self.lock = threading.RLock()
+
+    _WRITE_KEYWORDS = (
+        "insert", "update", "delete", "replace", "upsert", "create", "drop",
+        "alter", "vacuum", "attach", "detach", "pragma", "begin", "commit",
+        "rollback", "savepoint", "release", "grant", "revoke", "truncate",
+    )
+
+    @classmethod
+    def classify_sql(cls, sql: str) -> str:
+        """把 SQL 归类成 read / write（按首个关键字判断，够用且不会误判 UPDATE...FROM）。"""
+        if not sql:
+            return "read"
+        head = sql.lstrip().lstrip("([").split(None, 1)
+        if not head:
+            return "read"
+        first = head[0].lower().strip(";")
+        return "write" if first in cls._WRITE_KEYWORDS else "read"
+
+    def get_rw_ratio(self) -> str:
+        """读写配比，例如 "12.40 : 1"；没有写操作时明确说"只读"。"""
+        with self.lock:
+            reads, writes = self.read_count, self.write_count
+        if reads == 0 and writes == 0:
+            return "未采集（profiler 尚无记录）"
+        if writes == 0:
+            return f"{reads} : 0（只读）"
+        return f"{reads / writes:.2f} : 1"
 
     def record_query(
         self,
@@ -82,7 +113,13 @@ class QueryProfiler:
             thread_id=threading.get_ident(),
         )
 
+        kind = self.classify_sql(sql)
+
         with self.lock:
+            if kind == "write":
+                self.write_count += 1
+            else:
+                self.read_count += 1
             self.query_history.append(metrics)
 
             # 慢查询检测
@@ -96,9 +133,22 @@ class QueryProfiler:
             stats["total_time"] += duration
             stats["avg_time"] = stats["total_time"] / stats["count"]
 
+    # 标准化结果缓存：这条路径挂在 SQLAlchemy 的 after_cursor_execute 上，
+    # **每一条 SQL 都会走**，而原来的实现每次都在函数里 import re 再跑两条正则。
+    # 同一个调用点发出的 SQL 字符串几乎完全一样，直接按原文缓存。
+    _NORMALIZE_CACHE_MAX = 512
+
     def _normalize_sql(self, sql: str) -> str:
-        """标准化SQL语句"""
-        # 简单的SQL标准化：移除参数值，保留结构
+        """标准化SQL语句（带缓存：同一条 SQL 原文只算一次）"""
+        cached = _NORMALIZE_CACHE.get(sql)
+        if cached is not None:
+            return cached
+        result = self._normalize_sql_uncached(sql)
+        if len(_NORMALIZE_CACHE) < self._NORMALIZE_CACHE_MAX:
+            _NORMALIZE_CACHE[sql] = result
+        return result
+
+    def _normalize_sql_uncached(self, sql: str) -> str:
         import re
 
         # 移除注释
@@ -186,6 +236,21 @@ class DatabaseMonitor:
         self.lock = threading.RLock()
         self.monitoring = False
         self.monitor_task = None
+
+    def sample_now(self) -> Optional["DatabaseMetrics"]:
+        """立刻采一个点并写进历史（面板打开时用来自证「有数据」）。
+
+        为什么需要它：监控是 60s 一次的后台任务，第一次打开性能面板时历史还是空的，
+        面板只能显示「尚无样本」。这里同步采一次（调用方负责放进线程池）。
+        """
+        try:
+            metrics = self._collect_metrics()
+        except Exception as e:
+            logger.error(f"[DBMonitor] sample_now 采集失败: {e}", exc_info=True)
+            return None
+        with self.lock:
+            self.metrics_history.append(metrics)
+        return metrics
 
     async def start_monitoring(self, interval: int = 60):
         """开始异步监控"""
@@ -284,7 +349,8 @@ class DatabaseMonitor:
             engine = get_engine()
             pool = engine.pool
             return pool.checkedout() if hasattr(pool, "checkedout") else 0
-        except Exception:
+        except Exception as e:
+            logger.warning("[DBMonitor] _get_connection_count失败，返回默认值0: %s", e)
             return 0
 
     def _get_cache_hit_ratio(self) -> float:
@@ -296,7 +362,8 @@ class DatabaseMonitor:
                 if stats and stats[0] > 0:
                     return 0.85  # 估算值
                 return 0.0
-        except Exception:
+        except Exception as e:
+            logger.warning("[DBMonitor] _get_cache_hit_ratio失败，返回默认值0.0: %s", e)
             return 0.0
 
     def get_metrics_summary(self, hours: int = 1) -> Dict[str, Any]:
@@ -518,6 +585,9 @@ class PerformanceAnalyzer:
         return report
 
 
+# _normalize_sql 的原文→标准化缓存（挂在每条 SQL 的必经路径上，必须便宜）
+_NORMALIZE_CACHE: Dict[str, str] = {}
+
 # 全局实例
 query_profiler = QueryProfiler()
 db_monitor = DatabaseMonitor()
@@ -597,6 +667,10 @@ def get_performance_dashboard() -> Dict[str, Any]:
             "slow_queries": query_profiler.get_slow_queries(5),
             "top_queries": query_profiler.get_top_queries(5),
             "timeline": query_profiler.get_query_timeline(60),
+            # 真实计数，不再是面板里那个永远缺省的 rw_ratio
+            "reads": query_profiler.read_count,
+            "writes": query_profiler.write_count,
+            "rw_ratio": query_profiler.get_rw_ratio(),
         },
         "system_metrics": db_monitor.get_metrics_summary(hours=1),
         "alerts": db_monitor.get_alerts(),

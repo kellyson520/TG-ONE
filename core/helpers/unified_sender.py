@@ -45,9 +45,11 @@ class UnifiedSender:
     def _prepare_kwargs(self, kwargs: dict) -> dict:
         """Filter and prepare safe kwargs for Telethon."""
         valid_keys = [
-            'reply_to', 'buttons', 'message_thread_id', 
-            'parse_mode', 'link_preview', 'formatting_entities', 
-            'schedule', 'silent', 'background'
+            'reply_to', 'buttons', 'message_thread_id',
+            'parse_mode', 'link_preview', 'formatting_entities',
+            'schedule', 'silent', 'background',
+            # 发送通道：由 queue_service 消费（限流键按通道隔离），最终不会落到 Telethon
+            'channel',
         ]
         return {k: v for k, v in kwargs.items() if k in valid_keys and v is not None}
 
@@ -63,8 +65,8 @@ class UnifiedSender:
             buttons = kwargs.pop('buttons', None)
             
             # Send Album
-            mod = __import__('services.queue_service', fromlist=['send_file_queued'])
-            await mod.send_file_queued(
+            from services.queue_service import send_file_queued
+            await send_file_queued(
                 self.client,
                 target_id,
                 media,
@@ -80,8 +82,8 @@ class UnifiedSender:
                     'message_thread_id': kwargs.get('message_thread_id'),
                     'buttons': buttons
                 }
-                mod = __import__('services.queue_service', fromlist=['send_message_queued'])
-                await mod.send_message_queued(
+                from services.queue_service import send_message_queued
+                await send_message_queued(
                     self.client,
                     target_id,
                     "👇 互动按钮",
@@ -90,8 +92,8 @@ class UnifiedSender:
                 )
         else:
             # Single Media
-            mod = __import__('services.queue_service', fromlist=['send_file_queued'])
-            await mod.send_file_queued(
+            from services.queue_service import send_file_queued
+            await send_file_queued(
                 self.client, 
                 target_id, 
                 media, 
@@ -110,8 +112,8 @@ class UnifiedSender:
                 logger.warning(f"UnifiedSender: Ignored empty text send request to {target_id}")
                 return
 
-        mod = __import__('services.queue_service', fromlist=['send_message_queued'])
-        await mod.send_message_queued(
+        from services.queue_service import send_message_queued
+        await send_message_queued(
             self.client,
             target_id,
             text,

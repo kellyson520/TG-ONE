@@ -1,7 +1,7 @@
 import asyncio
 import logging
 import random
-from typing import Any, Callable, Awaitable, Dict, Tuple
+from typing import Any, Callable, Awaitable, Dict, Optional, Tuple
 from collections import defaultdict, OrderedDict
 from core.exceptions import TransientError
 from services.network.pid import PIDController
@@ -12,6 +12,10 @@ logger = logging.getLogger(__name__)
 
 # 全局限流状态记录，供测试和监控使用
 _flood_wait_until = {}
+
+# 「限流已到期」的判定容差（秒）。asyncio.sleep 醒来后浮点残差可能还剩微秒级，
+# 严格 > 0 会把刚等到期的通道又判成限流中。
+_FLOOD_WAIT_EPSILON = 0.05
 
 
 def _is_retryable_telegram_operation_error(error: Exception) -> bool:
@@ -318,6 +322,7 @@ class MessageQueueService:
                 await asyncio.sleep(1)
 
 from core.config import settings
+from services.send_channel import scope as channel_scope
 
 class TelegramQueueService:
     """Telegram API 限流与并发管理服务"""
@@ -372,7 +377,10 @@ class TelegramQueueService:
                 cache.pop(key, None)
 
     def _trim_flood_wait_cache(self):
-        now = time.time()
+        # [FIX] 必须与 _handle_flood_wait/_flood_wait_remaining 用同一个时钟。
+        # 之前这里留的 time.time() 与 monotonic 混用，会让刚写入的限流记录被当成
+        # 「早已过期」立刻删掉 —— 限流保护静默失效（单元测试当场抓到）。
+        now = time.monotonic()
         for key, until in list(self._flood_wait_until.items()):
             if until <= now:
                 self._flood_wait_until.pop(key, None)
@@ -385,9 +393,20 @@ class TelegramQueueService:
         for key, _ in oldest:
             self._flood_wait_until.pop(key, None)
 
-    async def run_guarded_operation(self, target_chat_id, source_chat_id, operation_name, func, handle_flood_wait_sleep=True):
-        target_key = str(target_chat_id)
-        pair_key = f"{source_chat_id}->{target_chat_id}" if source_chat_id else f"bot->{target_chat_id}"
+    async def run_guarded_operation(self, target_chat_id, source_chat_id, operation_name, func,
+                                    handle_flood_wait_sleep=True, channel: str = "user"):
+        """节流闸门 + 熔断 + FloodWait 记账。
+
+        channel: 发送通道名（默认 user）。限流键**必须**按通道隔离，否则多通道时
+        A 通道吃到的 FloodWait 会把 B 通道一起冻住，吞吐不升反降。
+        user 通道的键与历史实现逐字相同（channel_scope 对 user 是恒等返回）。
+
+        顺带修掉一处历史笔误：copy 路径 source_chat_id 为 None 时旧代码把 pair 键写成
+        f"bot->{target}" —— 那个字面量 "bot" 与真正的 bot 通道毫无关系，多通道下会让
+        "无源（copy）发送"与"bot 通道"共用一把锁，互相堵死。改成 nosource。
+        """
+        target_key = channel_scope(channel, str(target_chat_id))
+        pair_key = channel_scope(channel, f"{source_chat_id or 'nosource'}->{target_chat_id}")
         async def _run_with_retry():
             backoff = [0.0, 0.7, 1.5]
             last_exc = None
@@ -402,7 +421,13 @@ class TelegramQueueService:
                     return result
                 except Exception as e:
                     last_exc = e
-                    from telethon.errors import FloodWaitError, MessageIdInvalidError, PeerIdInvalidError, ChatAdminRequiredError
+                    from telethon.errors import (FloodWaitError, MessageIdInvalidError,
+                                                 PeerIdInvalidError, ChatAdminRequiredError,
+                                                 ChannelPrivateError)
+                    try:
+                        from telethon.errors import PersistentTimestampOutdatedError
+                    except ImportError:
+                        PersistentTimestampOutdatedError = ()
                     
                     # 1. 处理 FloodWait (需要等待并重试)
                     seconds = None
@@ -421,7 +446,10 @@ class TelegramQueueService:
                         raise FloodWaitException(seconds)
                     
                     # 2. 处理终端错误 (不应重试)
-                    if isinstance(e, (MessageIdInvalidError, PeerIdInvalidError, ChatAdminRequiredError)):
+                    if isinstance(e, (MessageIdInvalidError, PeerIdInvalidError, ChatAdminRequiredError,
+                                      ChannelPrivateError, PersistentTimestampOutdatedError)):
+                        # PersistentTimestampOutdatedError: 源消息时间戳太旧，目标频道拒收，重试无用
+
                         logger.warning(f"Terminal Telegram error in {operation_name}: {e}. Skipping retries.")
                         raise e
 
@@ -481,7 +509,13 @@ class TelegramQueueService:
         return seconds * random.uniform(max(0.0, 1.0 - jitter), 1.0 + jitter)
 
     def _flood_wait_remaining(self, target_key: str) -> float:
-        return max(0.0, self._flood_wait_until.get(target_key, 0) - time.time())
+        # 用 monotonic 而不是 time.time()：这台机器上实测过墙钟跳变（日志时间戳从 15:4x
+        # 跳到 23:4x），墙钟回拨会让「限流已过期」判断成还有几十万秒，把通道冻死。
+        remaining = self._flood_wait_until.get(target_key, 0) - time.monotonic()
+        # 早过期容差：sleep(remaining) 醒来后可能还剩 1e-7 秒浮点残差，严格 `> 0`
+        # 就会把「刚等完」误判成「还在限流」并抛 FloodWaitException —— CI 上偶发失败
+        # 正是这个（test_short_flood_wait_does_not_hold_global_semaphore）。
+        return remaining if remaining > _FLOOD_WAIT_EPSILON else 0.0
 
     async def _sleep_or_raise_flood_wait(self, target_key: str) -> None:
         wait_seconds = self._flood_wait_remaining(target_key)
@@ -496,7 +530,7 @@ class TelegramQueueService:
     def _handle_flood_wait(self, target_key, pair_key, seconds):
         import random
         self._trim_flood_wait_cache()
-        self._flood_wait_until[target_key] = time.time() + float(seconds) * random.uniform(0.8, 1.2)
+        self._flood_wait_until[target_key] = time.monotonic() + float(seconds) * random.uniform(0.8, 1.2)
         self._trim_flood_wait_cache()
 
 telegram_queue_service = TelegramQueueService()
@@ -509,26 +543,44 @@ def _is_retryable_queue_error(error: Exception) -> bool:
 
 async def send_message_queued(client, target_chat_id, message, **kwargs):
     handle_flood_wait_sleep = _pop_handle_flood_wait_sleep(kwargs)
+    channel = kwargs.pop("channel", "user")
     return await telegram_queue_service.run_guarded_operation(
         target_chat_id,
         None,
         "SendMsg",
         lambda: client.send_message(target_chat_id, message, **kwargs),
         handle_flood_wait_sleep=handle_flood_wait_sleep,
+        channel=channel,
     )
 async def send_file_queued(client, target_chat_id, file, **kwargs):
     handle_flood_wait_sleep = _pop_handle_flood_wait_sleep(kwargs)
+    channel = kwargs.pop("channel", "user")
     return await telegram_queue_service.run_guarded_operation(
         target_chat_id,
         None,
         "SendFile",
         lambda: client.send_file(target_chat_id, file, **kwargs),
         handle_flood_wait_sleep=handle_flood_wait_sleep,
+        channel=channel,
     )
+_BATCH_KWARGS = ("silent", "background", "with_my_score")
+
+
 async def forward_messages_queued(client, source_chat_id, target_chat_id, messages, **kwargs):
-    use_batch = settings.ENABLE_BATCH_FORWARD_API
+    """转发（自动选择批量 / 单条）。
+
+    新增两个显式参数（从 kwargs 里剥，不污染下游）：
+      message_thread_id: 目标话题 ID → top_msg_id（原先透传进 api_optimizer 会 TypeError，
+          被当成「批量失败」静默降级成逐条，话题规则因此从没走过批量）
+      return_details: True 时返回 {"sent_ids": [...], "failed_ids": {id: err}, "results": [...]}，
+          供 sender 按条记账；False 时保持旧返回值（兼容既有调用方）
+    """
+    return_details = bool(kwargs.pop("return_details", False))
+    message_thread_id = kwargs.pop("message_thread_id", None)
+    channel = kwargs.pop("channel", "user")
+    batch_kwargs = {k: v for k, v in kwargs.items() if k in _BATCH_KWARGS}
     handle_flood_wait_sleep = _pop_handle_flood_wait_sleep(kwargs)
-    
+
     # 获取消息 ID 列表供批量使用
     if isinstance(messages, int):
         ids = [messages]
@@ -538,43 +590,124 @@ async def forward_messages_queued(client, source_chat_id, target_chat_id, messag
         ids = [m.id if hasattr(m, 'id') else m for m in messages]
     else:
         ids = [messages]
+    # 去重但保持到达顺序（原来用 set 会打乱顺序，相册连续性靠顺序）
+    ids = list(dict.fromkeys(int(i) for i in ids))
+
+    sent_ids: list = []
+    failed_ids: dict = {}
+    results: list = []
+
+    use_batch = settings.ENABLE_BATCH_FORWARD_API
 
     if use_batch and len(ids) > 1:
         from services.network.telegram_api_optimizer import api_optimizer
         try:
-            return await telegram_queue_service.run_guarded_operation(
-                target_chat_id, source_chat_id, "ForwardBatch", 
-                lambda: api_optimizer.forward_messages_batch(client, source_chat_id, target_chat_id, ids, **kwargs),
+            res = await telegram_queue_service.run_guarded_operation(
+                target_chat_id, source_chat_id, "ForwardBatch",
+                lambda: api_optimizer.forward_messages_batch(
+                    client, source_chat_id, target_chat_id, ids,
+                    message_thread_id=message_thread_id, **batch_kwargs
+                ),
                 handle_flood_wait_sleep=handle_flood_wait_sleep,
+                channel=channel,
             )
+            sent_ids = list(ids)
+            results = res
+            if return_details:
+                return {"sent_ids": sent_ids, "failed_ids": {}, "results": res}
+            return res
         except Exception as e:
             if _is_retryable_queue_error(e):
+                # 限流/熔断必须整批抛出：拆成 N 次单条只会把限流放大 N 倍
                 raise
             logger.warning(f"Batch forward failed, falling back to individual calls: {e}")
-            # Fallback to individual
-            results = []
+            # 整批失败 → 逐条重试，且**逐条记录**（旧实现只 log 一句就 return，等于伪造成功）
             for msg_id in ids:
                 try:
-                    res = await telegram_queue_service.run_guarded_operation(
-                        target_chat_id, source_chat_id, "ForwardSingle", 
-                        lambda m=msg_id: client.forward_messages(target_chat_id, m, from_peer=source_chat_id, **kwargs),
+                    single_kwargs = dict(batch_kwargs)
+                    if message_thread_id:
+                        single_kwargs["reply_to"] = message_thread_id
+                    res_one = await telegram_queue_service.run_guarded_operation(
+                        target_chat_id, source_chat_id, "ForwardSingle",
+                        lambda m=msg_id: client.forward_messages(
+                            target_chat_id, m, from_peer=source_chat_id, **single_kwargs),
                         handle_flood_wait_sleep=handle_flood_wait_sleep,
+                channel=channel,
                     )
-                    results.append(res)
+                    results.append(res_one)
+                    sent_ids.append(msg_id)
                 except Exception as ex:
                     if _is_retryable_queue_error(ex):
                         raise
+                    failed_ids[msg_id] = f"{type(ex).__name__}: {ex}"
                     logger.warning(f"Failed to forward message {msg_id} during fallback: {ex}")
+            if return_details:
+                return {"sent_ids": sent_ids, "failed_ids": failed_ids, "results": results}
             return results
 
     # 单条转发或不启用批量
-    return await telegram_queue_service.run_guarded_operation(
+    single_kwargs = dict(batch_kwargs)
+    if message_thread_id:
+        single_kwargs["reply_to"] = message_thread_id
+    res = await telegram_queue_service.run_guarded_operation(
         target_chat_id,
         source_chat_id,
         "Forward",
-        lambda: client.forward_messages(target_chat_id, messages, from_peer=source_chat_id, **kwargs),
+        lambda: client.forward_messages(target_chat_id, messages, from_peer=source_chat_id, **single_kwargs),
         handle_flood_wait_sleep=handle_flood_wait_sleep,
+        channel=channel,
     )
+    if return_details:
+        return {"sent_ids": list(ids), "failed_ids": {}, "results": res}
+    return res
+
+# 按 client 分桶：bot 通道的预热绝不能吃掉 user 通道的 60s 冷却（反之亦然）
+_ENTITY_WARM_LOCKS: Dict[int, "asyncio.Lock"] = {}
+_ENTITY_WARM_LAST_TS: Dict[int, float] = {}
+
+
+def _is_entity_cache_miss(exc: BaseException) -> bool:
+    """Telethon 拿不到 access_hash 时的报错特征。"""
+    return "Could not find the input entity" in str(exc)
+
+
+async def _warm_entities_once(client) -> bool:
+    """拉一遍 dialogs 把实体写进 session（带进程内冷却，避免被坏 chat_id 反复触发）。
+
+    Returns:
+        True 表示刚补过缓存（可以重试一次），False 表示处于冷却期（不要重试）
+    """
+    client_id = id(client)
+    lock = _ENTITY_WARM_LOCKS.get(client_id)
+    if lock is None:
+        lock = _ENTITY_WARM_LOCKS.setdefault(client_id, asyncio.Lock())
+
+    cooldown = float(getattr(settings, "ENTITY_RECOVERY_COOLDOWN_S", 60) or 0)
+    limit = int(getattr(settings, "ENTITY_CACHE_WARM_LIMIT", 500) or 0)
+    if limit <= 0:
+        return False
+
+    async with lock:
+        now = time.monotonic()
+        last = _ENTITY_WARM_LAST_TS.get(client_id, 0.0)
+        if now - last < cooldown:
+            logger.debug("实体缓存补偿处于冷却期（%.1fs 前刚补过）", now - last)
+            return False
+        _ENTITY_WARM_LAST_TS[client_id] = now
+        try:
+            served = 0
+            async for _ in client.iter_dialogs(limit=limit):
+                served += 1
+            logger.info("实体缓存补偿完成: %d 个会话", served)
+            return True
+        except (FloodWaitException, TransientError):
+            # 拉 dialogs 本身被限流/抖动：必须上抛让队列退避，不能吞成"复缓存失败"
+            _ENTITY_WARM_LAST_TS[client_id] = 0.0   # 让下一次还能立刻重试
+            raise
+        except Exception as e:
+            logger.warning("实体缓存补偿失败: %s: %s", type(e).__name__, e)
+            return False
+
 
 async def get_messages_queued(client, chat_id, ids=None, **kwargs):
     """
@@ -585,20 +718,16 @@ async def get_messages_queued(client, chat_id, ids=None, **kwargs):
         try:
             return await client.get_messages(chat_id, ids=ids, **kwargs)
         except ValueError as e:
-            # 捕获 Telethon 实体缺失错误
-            if "Could not find the input entity" in str(e):
-                logger.info(f"Entities cache miss for {chat_id}, attempting to resolve via get_entity...")
-                try:
-                    # 获取实体详情（会尝试通过 API 获取并更新缓存）
-                    await client.get_entity(chat_id)
-                    # 再次尝试获取消息
-                    return await client.get_messages(chat_id, ids=ids, **kwargs)
-                except Exception as ex:
-                    logger.error(f"Failed to resolve entity for {chat_id}: {ex}")
-                    if _is_retryable_queue_error(ex):
-                        raise
-                    raise e # 抛出原始的 ValueError
-            raise e
+            if not _is_entity_cache_miss(e):
+                raise
+            # 旧的"恢复"是调 client.get_entity(chat_id) —— 对纯数字 user_id 同样会抛
+            # 同一个 ValueError（没有 access_hash 就解析不出来），等于没修。
+            # 真正的补法是把会话列表拉一遍，让 Telethon 把 access_hash 写进 session。
+            logger.info("实体缓存缺失 chat=%s，拉一遍会话列表补齐 access_hash", chat_id)
+            warmed = await _warm_entities_once(client)
+            if not warmed:
+                raise
+            return await client.get_messages(chat_id, ids=ids, **kwargs)
         except Exception as e:
             raise e
 

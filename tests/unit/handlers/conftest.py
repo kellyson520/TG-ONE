@@ -3,6 +3,7 @@
 Handler 测试专用 conftest
 完全禁用全局 conftest 的数据库初始化
 """
+import importlib.util
 import sys
 from unittest.mock import MagicMock, AsyncMock
 
@@ -13,8 +14,10 @@ from unittest.mock import MagicMock, AsyncMock
 # Mock C 扩展库和异步库
 for lib in ["rapidfuzz", "numba", "duckdb", "pyarrow", "pandas", "apprise", "psutil"]:
     try:
-        __import__(lib)
-    except ImportError:
+        _spec = importlib.util.find_spec(lib)
+    except (ValueError, ModuleNotFoundError):
+        _spec = None
+    if _spec is None:
         sys.modules[lib] = MagicMock()
         sys.modules[f"{lib}.fuzz"] = MagicMock()
 
@@ -24,7 +27,19 @@ mock_aiofiles.open = MagicMock(return_value=AsyncMock())
 sys.modules["aiofiles"] = mock_aiofiles
 
 # Mock 底层工具
-for m in ["core.helpers.realtime_stats", "services.network.bot_heartbeat", "core.helpers.forward_recorder", "core.helpers.env_config"]:
+# [FIX] 原来是 4 个模块一次性 sys.modules 替换成 MagicMock 且**永不恢复** —— 这是整个
+# 测试套件的地雷：同一个 pytest 进程里，后面任何 import 这些模块的用例都会拿到 Mock，
+# 调用静默无效（不报错、什么都不做）。
+# 线上 CI 就是这么炸的：tests/unit/core/helpers/test_forward_recorder_stats.py 在本地
+# 单跑全绿，和 handlers 用例同 worker 跑就 8 个全红（函数还在，但变成了 Mock）。
+# core.helpers.forward_recorder 本身导入很轻（core.config + core.logging），不需要 Mock。
+_MOCKED_HEAVY_MODULES = [
+    "core.helpers.realtime_stats",
+    "services.network.bot_heartbeat",
+    "core.helpers.forward_recorder",
+    "core.helpers.env_config",
+]
+for m in _MOCKED_HEAVY_MODULES:
     sys.modules[m] = MagicMock()
 
 # Mock error handler

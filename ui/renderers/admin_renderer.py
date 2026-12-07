@@ -6,6 +6,40 @@ from ui.constants import UIStatus
 class AdminRenderer(BaseRenderer):
     """系统管理与监控渲染器"""
 
+    @staticmethod
+    def _storage_fallback(data: Dict[str, Any]) -> str:
+        """老数据里只有 total_size_mb，也把它拼成可读字符串，绝不回到 Unknown。"""
+        resources = data.get('system_resources') or {}
+        size_mb = resources.get('total_size_mb')
+        if size_mb is None:
+            return "读取失败: 数据层未提供存储字段"
+        try:
+            return f"{float(size_mb):.1f} MB"
+        except (TypeError, ValueError):
+            return f"读取失败: 非法值 {size_mb!r}"
+
+    @staticmethod
+    def _m(source: Dict[str, Any], key: str, *, unit: str = "", digits: int | None = None,
+           source_name: str = "数据") -> str:
+        """取一个指标值；缺了就说缺哪个字段，绝不用 0 / N/A / Unknown 冒充。
+
+        为什么不用默认值：面板上显示 0.0% 的 CPU 和「真的 0%」看起来完全一样，
+        这比光秃秃的 Unknown 更危险 —— 用户会以为是真数据。
+        """
+        value = (source or {}).get(key)
+        if value is None:
+            return f"未采集（{source_name}.{key} 缺失）"
+        # 文本字段（比如 top_type['type'] = 'text'）直接返回；只有要单位/小数位时才当数字
+        if digits is None and not unit:
+            return str(value)
+        try:
+            num = float(value)
+        except (TypeError, ValueError):
+            return f"读取失败: {value!r}"
+        if digits is None:
+            return f"{num:g}{unit}"
+        return f"{num:.{digits}f}{unit}"
+
     def render_system_hub(self, data: Dict[str, Any]) -> ViewResult:
         """渲染系统设置中心主页"""
         return (self.new_builder()
@@ -14,7 +48,10 @@ class AdminRenderer(BaseRenderer):
             .add_section("基础能力管理", "管理项目的数据库备份、垃圾清理及底层存储优化。", icon="🛠️")
             .add_status_grid({
                 "数据库状态": ("正常", UIStatus.SUCCESS),
-                "存储占用": data.get('db_size', 'Unknown'),
+                # 原来是 data.get('db_size', 'Unknown') —— 数据层从来没提供 db_size，
+                # 于是面板长期显示「存储占用: Unknown」。现在读 storage_summary（真实遍历
+                # data/ 与 db 文件得出的数字），量不出来时显示失败原因而不是 Unknown。
+                "存储占用": data.get('storage_summary') or self._storage_fallback(data),
                 "核心引擎": ("运行中", UIStatus.SUCCESS)
             })
             .add_button("数据库维护", action="new_menu:db_optimization_center", icon=UIStatus.SYNC)
@@ -29,22 +66,82 @@ class AdminRenderer(BaseRenderer):
 
     def render_db_performance_monitor(self, data: Dict[str, Any]) -> ViewResult:
         """渲染数据库性能监控视图"""
-        metrics = data.get('dashboard', {}).get('system_metrics', {})
-        cpu = metrics.get('cpu_usage', {}).get('avg', 0)
-        mem = metrics.get('memory_usage', {}).get('avg', 0)
+        dashboard = data.get('dashboard', {}) or {}
+        metrics = dashboard.get('system_metrics', {}) or {}
+        query_metrics = dashboard.get('query_metrics', {}) or {}
+
+        live = dashboard.get('live_resources') or {}
+        sample_count = metrics.get('sample_count')
+        monitor_error = dashboard.get('monitor_error')
+
+        def _metric(key: str, unit: str = "%") -> str:
+            """量不出来就说明为什么，绝不给一个看起来像真数据的 0 或 Unknown。
+
+            关键：**没有样本时 avg 恒为 0**，那是「没测」不是「测到 0」。
+            没样本一律报未采集，附带样本数和监控状态，方便一眼看出是不是没跑起来。
+            """
+            bucket = metrics.get(key) or {}
+            value = bucket.get('avg')
+            if sample_count == 0 or (value is None):
+                if monitor_error:
+                    return f"未采集（监控异常: {monitor_error}）"
+                if not sample_count:
+                    return "未采集（监控尚无样本，60s 一次）"
+                return f"未采集（{key} 无 avg）"
+            try:
+                return f"{float(value):.1f}{unit}"
+            except (TypeError, ValueError):
+                return f"读取失败: {value!r}"
+
+        cpu = _metric('cpu_usage')
+        mem = _metric('memory_usage')
+        conn = _metric('connection_count', unit="")
+
+        # 「实时资源占用」以前传的是空列表 → 面板渲染成「（暂无数据）」，纯黑箱。
+        live_lines = []
+        if live.get('cpu_percent') is not None:
+            live_lines.append(f"进程 CPU: {self._m(live, 'cpu_percent', unit='%', digits=1, source_name='live_resources')}")
+        if live.get('memory_percent') is not None:
+            live_lines.append(f"进程内存: {self._m(live, 'memory_percent', unit='%', digits=1, source_name='live_resources')}")
+        if live.get('uptime_hours') is not None:
+            live_lines.append(f"运行时长: {self._m(live, 'uptime_hours', unit=' h', digits=1, source_name='live_resources')}")
+        if sample_count:
+            live_lines.append(f"监控采样: {sample_count} 个/1h（间隔 60s）")
+        else:
+            live_lines.append(
+                "监控采样: 尚无样本"
+                + (f"（{monitor_error}）" if monitor_error else "（db_monitor 启动后 60s 内出第一个点）")
+            )
+        db_size = (metrics.get('database_size') or {})
+        if db_size.get('current'):
+            live_lines.append(f"数据库体积: {float(db_size['current']) / 1024 / 1024:.1f} MB")
+        if not live_lines:
+            live_lines.append("未采集（dashboard 为空）")
+        # 原来读的是 data['rw_ratio']，而控制器传的是 {'dashboard': ...} —— 顶层永远没有这个键，
+        # 面板就一直是「读写配比: N/A」。现在从 query_metrics 里取真实计数。
+        rw_ratio = query_metrics.get('rw_ratio')
+        if not rw_ratio:
+            reads, writes = query_metrics.get('reads'), query_metrics.get('writes')
+            if reads is None or writes is None:
+                rw_ratio = "未采集（query_metrics 缺 reads/writes）"
+            elif not writes:
+                rw_ratio = f"{reads} : 0（只读）"
+            else:
+                rw_ratio = f"{reads / writes:.2f} : 1"
         
         return (self.new_builder()
             .set_title("数据库性能监控", icon=UIStatus.SEARCH)
             .add_breadcrumb(["首页", "系统", "性能监控"])
-            .add_section("实时资源占用", [], icon="📊")
+            .add_section("实时资源占用", live_lines, icon="📊")
             .add_status_grid({
-                "CPU 负载": f"{cpu}%",
-                "内存占用": f"{mem}%",
-                "连接数": metrics.get('connection_count', {}).get('avg', 0)
+                "CPU 负载": cpu,
+                "内存占用": mem,
+                "连接数": conn
             })
             .add_section("查询效率分析", [
-                f"慢查询 (24h): {len(data.get('dashboard', {}).get('query_metrics', {}).get('slow_queries', []))} 条",
-                f"读写配比: {data.get('rw_ratio', 'N/A')}"
+                f"慢查询 (24h): {len(query_metrics.get('slow_queries') or [])} 条",
+                f"读写配比: {rw_ratio}",
+                f"读取次数: {query_metrics.get('reads', '未采集')} · 写入次数: {query_metrics.get('writes', '未采集')}"
             ], icon="⚡")
             .add_button("刷新面板", action="new_menu:refresh_db_performance", icon=UIStatus.SYNC)
             .add_button("查询分析", action="new_menu:db_query_analysis", icon=UIStatus.STAR)
@@ -147,17 +244,25 @@ class AdminRenderer(BaseRenderer):
         builder.set_title("转发分析面板", icon="📊")
         builder.add_breadcrumb(["首页", "分析中心"])
         
+        trend = overview.get('trend') or {}
+        trend_text = trend.get('text')
+        if trend_text is None:
+            trend_line = "未采集（overview.trend 缺失）"
+        else:
+            pct = trend.get('percentage')
+            trend_line = f"{trend_text} ({pct if pct is not None else '百分比缺失'}%)"
+
         builder.add_section("今日转发流", [
             f"总计转发: {today_total} 条",
-            f"环比昨日: {overview.get('trend', {}).get('text', 'N/A')} ({overview.get('trend', {}).get('percentage', 0)}%)",
-            f"存储占用: {overview.get('data_size_mb', 0.0):.1f} MB"
+            f"环比昨日: {trend_line}",
+            f"存储占用: {self._m(overview, 'data_size_mb', unit=' MB', digits=1, source_name='overview')}"
         ], icon="📈")
         
         top_type = data.get('top_type', {})
         if top_type:
             builder.add_section("内容偏好", [
-                f"最热门类型: {top_type.get('type', 'Unknown')} ({top_type.get('count', 0)}次)",
-                f"占比: {top_type.get('percentage', 0):.1f}%"
+                f"最热门类型: {self._m(top_type, 'type', source_name='top_type')} ({self._m(top_type, 'count', source_name='top_type')}次)",
+                f"占比: {self._m(top_type, 'percentage', unit='%', digits=1, source_name='top_type')}"
             ], icon="🎯")
             
         builder.add_button("详细分时统计", action="new_menu:detailed_analytics", icon="📊")
@@ -179,21 +284,21 @@ class AdminRenderer(BaseRenderer):
         builder.add_breadcrumb(["首页", "分析", "性能"])
         
         builder.add_status_grid({
-            "CPU": f"{sr.get('cpu_percent', 0):.1f}%",
-            "内存": f"{sr.get('memory_percent', 0):.1f}%",
-            "状态": sr.get('status', 'Unknown')
+            "CPU": self._m(sr, 'cpu_percent', unit='%', digits=1, source_name='system_resources'),
+            "内存": self._m(sr, 'memory_percent', unit='%', digits=1, source_name='system_resources'),
+            "状态": self._m(sr, 'status', source_name='system_resources')
         })
         
         builder.add_section("转发引擎效能", [
-            f"转发成功率: {pf.get('success_rate', 0):.1f}%",
-            f"平均响应时间: {pf.get('avg_response_time', 0)}s",
-            f"当前 TPS: {pf.get('current_tps', 0)}"
+            f"转发成功率: {self._m(pf, 'success_rate', unit='%', digits=1, source_name='performance')}",
+            f"平均响应时间: {self._m(pf, 'avg_response_time', unit='s', source_name='performance')}",
+            f"当前 TPS: {self._m(pf, 'current_tps', source_name='performance')}"
         ], icon="⚡")
         
         builder.add_section("调度队列负荷", [
-            f"活跃队列: {qs.get('active_queues', 0)}",
-            f"平均任务延迟: {qs.get('avg_delay', 'N/A')}",
-            f"错误率: {qs.get('error_rate', '0%')}"
+            f"活跃队列: {self._m(qs, 'active_queues', source_name='queue_status')}",
+            f"平均任务延迟: {self._m(qs, 'avg_delay', unit='s', source_name='queue_status')}",
+            f"错误率: {self._m(qs, 'error_rate', unit='%', source_name='queue_status')}"
         ], icon="📥")
         
         builder.add_button("刷新面板", "new_menu:performance_analysis", icon=UIStatus.SYNC)

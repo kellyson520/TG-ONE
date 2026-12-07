@@ -33,10 +33,17 @@ def static_with_hash(file_path: str) -> str:
         return f"/static/{file_path}"
 
 # Initialize Templates
+# web_admin 的前端是构建好的 SPA（frontend/dist/index.html），仓库里本来就没有 Jinja 模板目录，
+# 之前每次启动都刷一条 WARNING 属于噪音。这里按候选目录探测，找不到就安静降级为 None。
+_TEMPLATE_CANDIDATES = [TEMPLATES_DIR, os.path.join(BASE_DIR, "frontend", "dist")]
 templates = None
-if os.path.exists(TEMPLATES_DIR):
-    templates = Jinja2Templates(directory=TEMPLATES_DIR)
-    templates.env.globals['static_with_hash'] = static_with_hash
-    templates.env.globals['csrf_token_input'] = csrf_token_input
-else:
-    logger.warning(f"模板目录不存在: {TEMPLATES_DIR}")
+for _cand in _TEMPLATE_CANDIDATES:
+    if os.path.isdir(_cand) and any(f.endswith(".html") for f in os.listdir(_cand)):
+        templates = Jinja2Templates(directory=_cand)
+        templates.env.globals['static_with_hash'] = static_with_hash
+        templates.env.globals['csrf_token_input'] = csrf_token_input
+        logger.info(f"模板目录: {_cand}")
+        break
+if templates is None:
+    # 纯 API + 静态 SPA 模式下这是正常状态，不是错误
+    logger.info(f"未启用 Jinja 模板（纯 SPA 模式），候选目录均不含 .html: {_TEMPLATE_CANDIDATES}")
