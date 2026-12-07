@@ -8,6 +8,12 @@ from core.logging import short_id
 
 logger = logging.getLogger(__name__)
 
+# 异常在中间件链上会逐层被重新抛出。每层都打一条带完整堆栈的 ERROR 时，
+# 一次发送失败会按「中间件层数」放大（线上实测 7 层 → 12 个 traceback，
+# 单条消息失败就够触发日志告警风暴）。用这个标记保证同一次失败只由
+# 第一个观察到它的层打一次堆栈，其余层降级为 debug。
+_LOGGED_ATTR = "_pipeline_error_logged"
+
 @dataclass
 class MessageContext:
     client: Any                 # Telethon Client
@@ -83,7 +89,15 @@ class Pipeline:
                         await self.middlewares[index].process(ctx, lambda: _next(index + 1))
                         logger.debug(f"✅ [Pipeline] 中间件 {middleware_name} 执行成功，TraceID={trace_id}")
                     except Exception as e:
-                        logger.error(f"❌ [Pipeline] 中间件 {middleware_name} 执行失败，TraceID={trace_id}，错误={e}", exc_info=True)
+                        # 只在异常第一次被观察到时打堆栈；外层重抛不再重复打。
+                        if not getattr(e, _LOGGED_ATTR, False):
+                            logger.error(f"❌ [Pipeline] 中间件 {middleware_name} 执行失败，TraceID={trace_id}，错误={e}", exc_info=True)
+                            try:
+                                setattr(e, _LOGGED_ATTR, True)
+                            except Exception:
+                                pass
+                        else:
+                            logger.debug(f"↩️ [Pipeline] 中间件 {middleware_name} 透传上游异常，TraceID={trace_id}")
                         ctx.error = e
                         ctx.is_terminated = True
                         raise e 
@@ -95,7 +109,11 @@ class Pipeline:
                 logger.debug(f"✅ [Pipeline] 流程执行完成，TraceID={trace_id}")
                 
         except Exception as e:
-            logger.error(f"❌ [Pipeline] 整体流程执行失败，TraceID={trace_id}，错误={e}", exc_info=True)
+            if getattr(e, _LOGGED_ATTR, False):
+                # 堆栈已经在首次观察到异常的中间件层打过，这里只留一条收口摘要
+                logger.error(f"❌ [Pipeline] 整体流程执行失败，TraceID={trace_id}，错误={e}")
+            else:
+                logger.error(f"❌ [Pipeline] 整体流程执行失败，TraceID={trace_id}，错误={e}", exc_info=True)
             raise
         finally:
             trace_id_var.reset(token)
