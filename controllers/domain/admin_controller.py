@@ -342,7 +342,8 @@ class AdminController(BaseController):
         try:
             await self.notify(event, "🧹 正在压实归档文件碎片...")
             from repositories.archive_store import compact_small_files
-            from core.constants import TABLE_NAMES # 假设有这个或者直接循环已知表
+            # 这里原本 `from core.constants import TABLE_NAMES` —— 那个常量根本不存在，
+            # 且导入后并未使用（下面 tables 是显式列表），点"压实归档"会先 ImportError。
             
             tables = ["forward_logs", "media_signatures", "task_history"] # 核心表
             total_compacted = 0

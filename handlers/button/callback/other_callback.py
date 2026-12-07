@@ -151,6 +151,17 @@ async def callback_dedup_scan_now(event, rule_id, session, message, data):
         await event.answer("❌ 扫描失败")
 
 
+async def callback_delete_duplicates(event, rule_id, session, message, data):
+    """去重的「删除」动作。
+
+    controllers/domain/media_controller.py:792 的 run_legacy_dedup_cmd 会
+        from handlers.button.callback.other_callback import callback_delete_duplicates
+    但同名函数不存在（只有 callback_confirm_delete_duplicates），点"删除重复"
+    直接 ImportError。语义上 delete 就是执行清理，直接委托给 confirm 流程。
+    """
+    return await callback_confirm_delete_duplicates(event, rule_id, session, message, data)
+
+
 async def callback_confirm_delete_duplicates(event, rule_id, session, message, data):
     """正式执行删除重复"""
     try:

@@ -159,6 +159,16 @@ async def callback_set_media_extensions(event, rule_id, session, message, data):
     return
 
 
+async def callback_media_extensions(event, rule_id, session, message, data):
+    """媒体扩展名设置入口。
+
+    controllers/domain/media_controller.py:441 的 show_media_extensions 导入了这个名字，
+    但模块里只有 callback_media_extensions_page / callback_set_media_extensions ——
+    点「媒体扩展名」必抛 ImportError。入口语义等同 set_media_extensions，直接委托。
+    """
+    return await callback_set_media_extensions(event, rule_id, session, message, data)
+
+
 async def callback_media_extensions_page(event, rule_id, session, message, data):
     parts = data.split(":")
     if len(parts) >= 3:
