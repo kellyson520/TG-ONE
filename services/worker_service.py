@@ -103,6 +103,21 @@ class _ChatLogLimiter:
 _source_miss_limiter = _ChatLogLimiter(300.0)
 
 
+
+# 这些异常重试无意义，属于"这条消息本来就不该发出去"，按预期失败处理
+_EXPECTED_SKIP_ERRORS = (
+    'ChannelPrivateError', 'ChannelInvalidError', 'MessageIdInvalidError',
+    'PersistentTimestampOutdatedError', 'ChatWriteForbiddenError',
+    'UserBannedInChannelError', 'ChatAdminRequiredError', 'PeerIdInvalidError',
+)
+
+
+def _is_expected_skip_error(e: BaseException) -> bool:
+    """按类名判断（避免 telethon 版本差异导致 import 失败）。"""
+    names = {c.__name__ for c in type(e).__mro__}
+    return bool(names & set(_EXPECTED_SKIP_ERRORS))
+
+
 class WorkerService:
     def __init__(self, client, task_repo, pipeline, downloader=None):
         self.client = client
@@ -761,8 +776,16 @@ class WorkerService:
             log.warning(f"任务遇到瞬态错误，将重试: 类型={type(e).__name__}, 错误={str(e)}")
             await self._retry_group(all_tasks, e, log)
         elif isinstance(e, PermanentError):
-            log.error(f"任务永久失败: 错误={str(e)}, 类型=Permanent, 规则ID={task.rule_id if hasattr(task, 'rule_id') else 'N/A'}", exc_info=True)
+            # [FIX] 永久失败是业务结果（源消息被删 / 无权访问 / 目标拒收），不是程序 bug。
+            # 之前用 error + exc_info 打全栈，一天能刷出几百行 ERROR，真正的 bug 反而被埋掉。
+            log.warning(f"任务永久失败: 错误={str(e)[:200]}, 类型=Permanent, "
+                        f"规则ID={task.rule_id if hasattr(task, 'rule_id') else 'N/A'}")
             await self._fail_group(all_tasks, str(e))
+        elif _is_expected_skip_error(e):
+            # 频道私有 / 源消息被删 / 时间戳过旧：重试一万次也不会好，记 WARNING 直接标记失败
+            log.warning(f"任务跳过(预期内): 类型={type(e).__name__}, 错误={str(e)[:160]}, "
+                        f"任务ID={short_id(task.id)}, 消息ID={msg_id}")
+            await self._fail_group(all_tasks, f"Skipped: {type(e).__name__}: {str(e)[:120]}")
         else:
             from core.helpers.id_utils import get_display_name_async
             chat_display = await get_display_name_async(chat_id) if chat_id else "unknown"

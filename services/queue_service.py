@@ -421,7 +421,13 @@ class TelegramQueueService:
                     return result
                 except Exception as e:
                     last_exc = e
-                    from telethon.errors import FloodWaitError, MessageIdInvalidError, PeerIdInvalidError, ChatAdminRequiredError
+                    from telethon.errors import (FloodWaitError, MessageIdInvalidError,
+                                                 PeerIdInvalidError, ChatAdminRequiredError,
+                                                 ChannelPrivateError)
+                    try:
+                        from telethon.errors import PersistentTimestampOutdatedError
+                    except ImportError:
+                        PersistentTimestampOutdatedError = ()
                     
                     # 1. 处理 FloodWait (需要等待并重试)
                     seconds = None
@@ -440,7 +446,10 @@ class TelegramQueueService:
                         raise FloodWaitException(seconds)
                     
                     # 2. 处理终端错误 (不应重试)
-                    if isinstance(e, (MessageIdInvalidError, PeerIdInvalidError, ChatAdminRequiredError)):
+                    if isinstance(e, (MessageIdInvalidError, PeerIdInvalidError, ChatAdminRequiredError,
+                                      ChannelPrivateError, PersistentTimestampOutdatedError)):
+                        # PersistentTimestampOutdatedError: 源消息时间戳太旧，目标频道拒收，重试无用
+
                         logger.warning(f"Terminal Telegram error in {operation_name}: {e}. Skipping retries.")
                         raise e
 
