@@ -55,21 +55,53 @@ async def init_db_tables(db_url: str) -> None:
         raise e  # 创建表失败是致命的
 
     # [WAL] SQLite 性能优化 PRAGMA（WAL 模式 + 调优参数）
+    # [FIX] 之前直接把 db_url 丢给 create_async_engine：当 db_url 是 sqlite:///xxx
+    # （同步 pysqlite 驱动）时会抛
+    #   The asyncio extension requires an async driver to be used.
+    #   The loaded 'pysqlite' is not async.
+    # 结果整段 PRAGMA 从来没生效过 —— WAL 没开、busy_timeout 还是默认 5s，
+    # 线上表现为 journal 顶到 journal_size_limit、偶发 database is locked。
+    # 另外 PRAGMA journal_mode 不能在事务里执行（SQLite 会静默忽略），
+    # 所以这里用 AUTOCOMMIT 连接，并把最终生效的 journal_mode 读回来记日志。
     if 'sqlite' in db_url:
         try:
+            from sqlalchemy.engine import make_url
             from sqlalchemy.ext.asyncio import create_async_engine
             from sqlalchemy import text
-            pragma_engine = create_async_engine(db_url, echo=False)
-            async with pragma_engine.begin() as conn:
-                await conn.execute(text("PRAGMA journal_mode = WAL"))        # 读写并发不互锁
-                await conn.execute(text("PRAGMA synchronous = NORMAL"))      # FULL→NORMAL，性能提升 3~5x
-                await conn.execute(text("PRAGMA cache_size = -64000"))       # 64MB 共享页缓存
-                await conn.execute(text("PRAGMA busy_timeout = 10000"))      # 10s 超时而非立即报错
-                await conn.execute(text("PRAGMA wal_autocheckpoint = 1000")) # 每 1000 页自动 checkpoint
-            await pragma_engine.dispose()
-            logger.info("[WAL] SQLite PRAGMA 优化已应用 (WAL + NORMAL sync + 64MB cache + 10s timeout)")
+
+            url = make_url(db_url)
+            if url.drivername == "sqlite":            # sqlite:/// → sqlite+aiosqlite:///
+                url = url.set(drivername="sqlite+aiosqlite")
+            elif url.drivername == "sqlite+pysqlite":  # 显式写了同步驱动
+                url = url.set(drivername="sqlite+aiosqlite")
+
+            pragma_engine = create_async_engine(
+                url.render_as_string(hide_password=False), echo=False
+            )
+            try:
+                async with pragma_engine.connect() as conn:
+                    await conn.execution_options(isolation_level="AUTOCOMMIT")
+                    for stmt in (
+                        "PRAGMA journal_mode = WAL",         # 读写并发不互锁（持久化在库头，只需设一次）
+                        "PRAGMA synchronous = NORMAL",       # FULL→NORMAL，性能提升 3~5x
+                        "PRAGMA cache_size = -64000",        # 64MB 共享页缓存
+                        "PRAGMA busy_timeout = 10000",       # 10s 超时而非立即报错
+                        "PRAGMA wal_autocheckpoint = 1000",  # 每 1000 页自动 checkpoint
+                    ):
+                        await conn.execute(text(stmt))
+                    mode = (await conn.execute(text("PRAGMA journal_mode"))).scalar()
+                    timeout = (await conn.execute(text("PRAGMA busy_timeout"))).scalar()
+            finally:
+                await pragma_engine.dispose()
+
+            if str(mode).lower() == "wal":
+                logger.info(f"[WAL] SQLite PRAGMA 已生效: journal_mode={mode}, busy_timeout={timeout}ms, cache=64MB")
+            else:
+                # 常见原因：库文件在只读挂载、或同一库被别的连接以非 WAL 打开
+                logger.warning(f"[WAL] PRAGMA 执行了但 journal_mode={mode}（期望 wal），WAL 未生效")
         except Exception as e:
             logger.warning(f"[WAL] SQLite PRAGMA 配置失败（非致命）: {e}")
+
 
 async def init_hotword_db() -> None:
     """初始化热词独占数据库 hotwords.db"""
