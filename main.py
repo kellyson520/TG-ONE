@@ -314,29 +314,37 @@ async def main():
         logger.info("KeyboardInterrupt in loop")
         handle_signal()
             
-    # 给优雅关闭一个总的硬超时 (40秒)，防止底层库死锁
+    # 给优雅关闭一个总的硬超时 (12秒)，防止底层库死锁
     # 独立线程兜底：uvicorn 的 lifespan 在多层 include_router 嵌套下关闭时会卡在
     # "generator didn't stop after athrow()"，asyncio.wait_for 的取消也停不下来，
     # 进程就永久留在 stopping（线上 2026-12-07 连续两次，只能人工 kill）。
-    # 线程不依赖事件循环，45 秒后无条件退出，保证任何 restart 都能回到 offline。
-    _shutdown_watchdog = threading.Timer(45.0, lambda: os._exit(lifecycle.exit_code or 0))
+    # 线程不依赖事件循环，18 秒后无条件退出（比 wait_for 多 6 秒余量），保证任何 restart 都能回到 offline。
+    _shutdown_watchdog = threading.Timer(18.0, lambda: os._exit(lifecycle.exit_code or 0))
     _shutdown_watchdog.daemon = True
     _shutdown_watchdog.start()
     try:
-        await asyncio.wait_for(lifecycle.stop(), timeout=40.0)
+        # [FIX] 40s → 12s。实测停一次要 60~70 秒，几乎全耗在这里等一个永远不会
+        # 干净结束的 teardown；12 秒足够关会话/落盘，超了就直接硬退。
+        await asyncio.wait_for(lifecycle.stop(), timeout=12.0)
     except asyncio.TimeoutError:
-        logger.critical("🚨 [FATAL] 优雅关闭严重超时 (40s)，强行终止进程！")
+        logger.critical("🚨 [FATAL] 优雅关闭严重超时 (12s)，强行终止进程！")
         os._exit(lifecycle.exit_code or 10)
     # 6. 返回退出码
     exit_code = lifecycle.exit_code
     logger.info(f"主程序退出, 退出码: {exit_code}")
-    
-    # 如果是更新，强行调用 os._exit 以确保守护进程能即时捕获，防止 asyncio.run 清理挂起
+
+    # [FIX] 一律 os._exit，不走 asyncio.run 的收尾。
+    # 收尾阶段 asyncio 会把 CancelledError athrow 进 FastAPI 的 merged_lifespan 生成器，
+    # 生成器再抛一次，contextlib 就报 "generator didn't stop after athrow()" ——
+    # 这条错误每次重启都刷一遍，而且它本身就是「关不干净」的证据。
+    # 我们的生命周期（lifecycle.stop()）已经跑完，剩下的收尾没必要交给 asyncio 赌。
     if exit_code == 10:
         logger.warning("🚀 正在通过 os._exit(10) 强制退出以触发系统更新...")
-        os._exit(10)
-        
-    return exit_code
+    else:
+        logger.info("🚀 生命周期已收尾，os._exit 直接退出（跳过 asyncio 收尾以避免 athrow 噪音）")
+    sys.stdout.flush()
+    sys.stderr.flush()
+    os._exit(exit_code or 0)
 
 if __name__ == '__main__':
     # 1. 创建并设置事件循环

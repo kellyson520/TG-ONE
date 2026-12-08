@@ -80,15 +80,19 @@ async def lifespan(app: FastAPI):
         logger.error(f"无法启动 WebSocket 日志推送: {e}")
         
     logger.info("Web Admin API 已启动")
+    # [FIX] 关闭期把异常「吞掉」而不是 raise。
+    # contextlib._AsyncGeneratorContextManager.__aexit__ 会 athrow() 把 CancelledError /
+    # GeneratorExit 抛进生成器；生成器若原样再抛出，contextlib 认为它「没有停止」，
+    # 于是抛 RuntimeError: generator didn't stop after athrow() —— 线上每次重启都刷一条，
+    # 而且这条错误会把真正的关闭流程掩埋掉。
     try:
         yield
     except asyncio.CancelledError:
-        logger.warning("Web Admin API 生命周期中断 (Cancelled)")
-        raise
+        logger.warning("Web Admin API 生命周期中断 (Cancelled)，按正常关闭处理")
+    except GeneratorExit:
+        logger.debug("Web Admin API 生命周期收到 GeneratorExit")
     except BaseException as e:
-        if not isinstance(e, GeneratorExit):
-            logger.error(f"Web Admin API 生命周期异常: {str(e)}", exc_info=True)
-        raise
+        logger.error(f"Web Admin API 生命周期异常: {str(e)}", exc_info=True)
     finally:
         logger.info("Web Admin API 已关闭")
 
@@ -370,6 +374,10 @@ async def start_web_server(host: str, port: int) -> None:
         port=port, 
         log_config=None,  # 禁用 uvicorn 内部日志配置
         timeout_keep_alive=30, # 保持连接超时
+        # [FIX] uvicorn 默认 timeout_graceful_shutdown=0 表示「无限等」，
+        # 线上一次 restart 在 stopping 状态卡 70~90 秒就是这么来的。
+        # 10 秒足够把 in-flight 请求收尾，超时就强断，别让面板一直停在 stopping。
+        timeout_graceful_shutdown=10,
     )
     
     # 手动设置 should_exit 而不是依赖 uvicorn 的信号处理

@@ -81,6 +81,34 @@ class TestLoggingOptimization(unittest.TestCase):
         print(f"Error log size: {err_size}")
         self.assertTrue(err_size > 0)
 
+    def test_background_flusher_writes_without_new_records(self):
+        """没有后续日志时也要在 flush_interval 内落盘（线上 app.log 静默的根因）"""
+        log_file = self.test_dir / "test_background_flush.log"
+        handler = BufferedRotatingFileHandler(
+            filename=str(log_file),
+            buffer_size=100,
+            flush_interval=0.5,
+        )
+        self.handlers_to_close.append(handler)
+
+        import uuid
+        logger = logging.getLogger(f"test_bg_flush_{uuid.uuid4().hex[:6]}")
+        logger.handlers = []
+        logger.addHandler(handler)
+        logger.setLevel(logging.INFO)
+        logger.propagate = False
+
+        # 只写一条：旧实现要等下一条日志进来才会检查 flush_interval
+        logger.info("single buffered message")
+        deadline = time.time() + 3.0
+        while time.time() < deadline:
+            if log_file.exists() and log_file.stat().st_size > 0:
+                break
+            time.sleep(0.1)
+
+        self.assertTrue(log_file.exists(), "日志文件未被创建")
+        self.assertIn("single buffered message", log_file.read_text(encoding="utf-8"))
+
     def test_telethon_clock_noise_is_rate_limited(self):
         log_filter = _ConsolidatedFilter()
 

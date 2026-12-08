@@ -147,9 +147,31 @@ class BufferedRotatingFileHandler(RotatingFileHandler):
         self._lock = threading.RLock()
         self._last_flush = time.time()
         self._is_flushing = False
-        
+        self._closed = False
+
+        # [FIX] 之前只有在「再来一条日志」时才会检查 flush_interval，
+        # 没有后台定时器 —— 于是启动期那十几行 INFO 会一直躺在内存里，
+        # 直到凑满 50 条或者又有新日志把它挤出去。表现就是：
+        # 进程明明在跑，app.log 却几小时不更新（线上 01:50→01:52 之后完全静默，
+        # 害得没法用日志验证任何改动）。
+        # 这里补一个守护线程，每 flush_interval 秒无条件落盘一次。
+        self._flusher = threading.Thread(
+            target=self._flush_loop, name="log-flusher", daemon=True
+        )
+        self._flusher.start()
+
         # 注册自动退出钩子
         atexit.register(self.close)
+
+    def _flush_loop(self) -> None:
+        """后台定时落盘，避免缓冲区长期不写文件"""
+        while not getattr(self, "_closed", False):
+            time.sleep(max(0.5, float(self.flush_interval)))
+            try:
+                self.flush()
+            except Exception:
+                # 落盘失败不能把线程打死，否则日志永久静默
+                pass
 
     def emit(self, record: logging.LogRecord):
         """将日志存入缓冲区，不立即写入"""
@@ -191,6 +213,7 @@ class BufferedRotatingFileHandler(RotatingFileHandler):
 
     def close(self):
         """关闭前必须清空缓冲"""
+        self._closed = True
         self.flush()
         super().close()
 

@@ -417,6 +417,16 @@ class Bootstrap:
             logger.info("数据库监控已启动（采样间隔 60s）")
         except Exception as e:
             logger.error(f"启动数据库监控失败: {e}", exc_info=True)
+
+        # [FIX] task_queue 只进不出的另一半：周期清理（详见 _task_queue_prune_loop 注释）
+        try:
+            exception_handler.create_task(
+                self._task_queue_prune_loop(),
+                name="task_queue_prune"
+            )
+            logger.info("task_queue 周期清理已启动（每 30 分钟，单批 5000 行）")
+        except Exception as e:
+            logger.error(f"启动 task_queue 周期清理失败: {e}", exc_info=True)
         
         # [Integration] 绑定休眠策略与墓碑机制
         # 当进入休眠时 -> 冻结状态释放内存
@@ -424,6 +434,48 @@ class Bootstrap:
         sleep_manager.register_on_sleep(lambda: exception_handler.create_task(tombstone.freeze(), name="auto_freeze"))
         # 当唤醒时 -> 复苏状态
         sleep_manager.register_on_wake(lambda: exception_handler.create_task(tombstone.resurrect(), name="auto_resurrect"))
+
+    async def _task_queue_prune_loop(self) -> None:
+        """周期性清理 task_queue 的历史记录。
+
+        线上每次启动都报「积压 11192 条历史任务」——根因是
+        services/db_maintenance_service.py 的 run_maintenance() 全仓没有任何调用点，
+        task_queue 只进不出，只有启动时那段紧急清理兜一次，所以每轮重启都能再攒一万条。
+        这里补上真正的周期任务：每 30 分钟删一批 completed/failed，单批 5000 行，
+        避免长事务长期持有写锁（WAL 下写锁会阻塞 checkpoint）。
+        """
+        interval = 1800
+        batch = 5000
+        while not self.coordinator.is_shutting_down():
+            try:
+                from core.db_factory import AsyncSessionManager
+                from sqlalchemy import text
+
+                deleted_total = 0
+                for _ in range(20):  # 单轮上限 10 万行，防止一次跑太久
+                    async with AsyncSessionManager() as session:
+                        res = await session.execute(text(
+                            "DELETE FROM task_queue WHERE id IN ("
+                            " SELECT id FROM task_queue"
+                            " WHERE status IN ('completed', 'failed')"
+                            " ORDER BY id LIMIT :lim)"
+                        ), {"lim": batch})
+                        await session.commit()
+                        n = res.rowcount or 0
+                    deleted_total += n
+                    if n < batch:
+                        break
+                if deleted_total:
+                    logger.info(f"[Prune] task_queue 清理 {deleted_total} 条历史任务")
+            except asyncio.CancelledError:
+                logger.info("[Prune] task_queue 清理任务已停止 (取消)")
+                break
+            except Exception as e:
+                logger.warning(f"[Prune] task_queue 清理失败（下一轮重试）: {e}")
+            try:
+                await asyncio.sleep(interval)
+            except asyncio.CancelledError:
+                break
 
     async def _resource_monitor_loop(self) -> None:
         """周期性资源监控"""
