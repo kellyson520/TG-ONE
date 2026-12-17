@@ -99,17 +99,13 @@ def setup_sqlite_performance(engine, enable_immediate: bool = True, pool_size: i
             cursor.execute("PRAGMA synchronous=NORMAL")
             cursor.execute("PRAGMA busy_timeout=15000")  # 避免锁等待把连接卡太久
             cursor.execute("PRAGMA journal_size_limit=20000000")  # 20MB
-            cursor.execute("PRAGMA temp_store=FILE")
-            # [FIX] 兜住 WAL 增长：原来只有 forward.db 在 db_init 里设了自动 checkpoint，
-            # 热词库等引擎没有，WAL 顶到 journal_size_limit 后就不再回收
+            # [FIX] 兜住 WAL 增长：原来只有 forward.db 的 db_init 设了自动 checkpoint，
+            # 热词库等引擎缺失，WAL 一旦顶到 journal_size_limit 就再也不会被回收
             # （线上见过 hotwords.db-wal = 134MB 恰好等于上限）。
             cursor.execute("PRAGMA wal_autocheckpoint=1000")
-            cursor.execute("PRAGMA mmap_size=33554432")   # 32MB，兼顾读取性能和 1G RAM VPS
-            # [MERGE-SYNC 2026-11-26] sync 的 #28（13fa981）把上面三项换成了按库大小规划的
-            # plan.to_sql()（cache_size / mmap_size / temp_store 全部动态）。本次合并按
-            # 「语义冲突保留 main」的口径，先保住 main 的固定值 + wal_autocheckpoint；
-            # build_pragma_plan() 仍在上面算出来供日志观测，但 #28 的档位规划尚未生效。
-            # 待办：单独 PR 重新引入 plan.to_sql()，先在 1G / 12G 两档库上验证再上。
+            # 按库大小规划的三项（原为固定 cache_size=-8000 / mmap=32MB / temp_store=FILE）
+            for stmt in plan.to_sql():
+                cursor.execute(stmt)
         except Exception as e:
             logger.error(f"[SQLiteConfig] 设置 PRAGMA 失败: {e}")
         finally:
