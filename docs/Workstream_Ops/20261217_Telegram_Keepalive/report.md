@@ -1,6 +1,7 @@
 # Telegram keepalive 修复 —— 运维说明（2026-12-17）
 
 已部署提交：`ccd3ef3`（`kellyson520/TG-ONE`，main；含前一版 `17d338f`）
+后续提交：`f78bcfb`（本文与 CHANGELOG 入库）、`730ae8f`（`sqlite_config.py` 漂移结案，见文末）
 线上对象：nodaroo `us5` 上的 `tg` 容器（server id `fda13185`，分配 `170.205.28.216:25975`）
 日志：容器内 `/data/logs/app.log`
 观测起算：容器 `16:32:33` 重启完成（`✅ 引导序列完成`），**24 h 观测钟从这一秒起算**
@@ -32,6 +33,8 @@ Telethon 1.42.0 的 `_keepalive_ping()` 发 `PingRequest`，而服务端只认 `
 - 重启：`kill` → offline +18 s → `start` → running，`16:32:33` 打出 `✅ 引导序列完成。系统现已运行。`
 - 重启后 `16:32:33 → 16:37:28`（5 分钟）：`Server closed the connection` **0 条**、
   `[ERROR]/[CRITICAL]` **0 条**、telethon WARNING 0 条。按 `90.002 s` 一条的老节奏，这 5 分钟本该断 3 次左右。
+- 拉长读数 `16:32:33 → 22:08:25`（**5 小时 36 分**）：断连 **0 条**（老节奏该断 ~220 次）、
+  `[ERROR]/[CRITICAL]` **0 / 0**。同一时段 `获取聊天实体超时` **24 次** —— 断连没了它还在，独立问题（见下文）。
 - 这 5 分钟里 `app.log` 只多 2 行（boot marker + `DedupRepo 以 db=None 构造`，后者是既有的良性 warn）。
   **一行新日志不等于卡死**：缓冲写入要等够 50 行或 3 秒，且上一版重启后也是过了 4 分钟才出第一条。
   进程真在跑的证据是 `cache.db-wal` 推到 `16:35:50`、`hotwords.db-wal` 推到 `16:35:33`。
@@ -84,24 +87,48 @@ Telethon 1.42.0 的 `_keepalive_ping()` 发 `PingRequest`，而服务端只认 `
 ## 整棵 live 树 vs `main` 的逐文件对比（已做完）
 
 扫了容器 526 个文件 / 76 个目录（跳过 `.local` `.cache` `.tmppip` `.duckdb` `data/` `__pycache__`；
-`services/dedup` 首次 list 超时后重试拿到）。**只有 1 处真漂移。**
+`services/dedup` 首次 list 超时后重试拿到）。**只有 1 处真漂移 —— 已在 `730ae8f` 结案，见下。**
 
 | 类别 | 结果 |
 | --- | --- |
 | 只 live 有（25 个） | `.env` `.token`、`app.py`、`worker_service.py`、`web_admin/PATCHES.md`、几个 tar.gz 补丁包、一堆 `*_result.txt`。属凭据 / 日志 / 历史补丁包，**不该进库**（`app.py`、`worker_service.py` 是旧入口遗留，真模块在 `services/worker_service.py`） |
 | 只 repo 有（1120 个） | 基本是 `.agent/skills/`、`docs/`、`tests/`、`.github/` —— 本来就不随 tarball 部署 |
-| 大小不一致（6 个） | `.gitignore`、`CHANGELOG.md`（本次改的）、`batch_sink.py` / `stats_repo.py` / `api_optimization.py`（只差注释）、`core/helpers/sqlite_config.py`（唯一语义漂移） |
+| 大小不一致（6 个） | `.gitignore`、`CHANGELOG.md`（本次改的）、`batch_sink.py` / `stats_repo.py` / `api_optimization.py`（只差注释）、`core/helpers/sqlite_config.py`（唯一语义漂移，**已结案**） |
 
-### 待主人决定：`core/helpers/sqlite_config.py` 漂移（**未同步，两边都没动**）
+### `core/helpers/sqlite_config.py` 漂移 —— 已结案（`730ae8f`）
 
-- **live**（`core/helpers/sqlite_config.py:105-110`，135 行）：`for stmt in plan.to_sql(): cursor.execute(stmt)`
-  —— 按库大小规划的三项 PRAGMA **真在线上生效**。此行号出自 @default 的容器读数，我没看容器。
-- **repo main**（139 行，我核过）：`:102` 起是固定的 `PRAGMA temp_store=FILE` / `:107` `PRAGMA mmap_size=33554432`，
-  `:108-110` 挂着 `[MERGE-SYNC 2026-11-26]` 注释说明 `#28` 的档位规划尚未生效，
-  `:112` 留了待办「单独 PR 重新引入 `plan.to_sql()`，先在 1G / 12G 两档库上验证再上」。
-- 也就是说：有人把那个待办直接上线了，但没进仓库。两个方向都要人拍 ——
-  提回 main 等于替「先在两档库验证」的待办结案（缺验证）；把仓库版部署下去会把线上正在生效的规划改回固定值。
-- **状态：待主人决定。本次既没提回 main，也没往容器部署仓库版。**
+**主人指令「同步到 main」→ 把线上正在跑的那版收回 main**，方向是「以 live 为准」：
+
+- 容器 `/core/helpers/sqlite_config.py` 5315 B、sha256 `316ddf39bfac18fd…`，与 `730ae8f` 的 blob 逐字节一致；
+  **用的是线上那版，不是把仓库旧版部署下去**（那种做法会把线上正在生效的 PRAGMA 规划改回固定值）。
+- 结案内容：`for stmt in plan.to_sql(): cursor.execute(stmt)`（`:107`）回到 main，之前那段
+  `PRAGMA temp_store=FILE` / `mmap_size=33554432` 与「#28 待办」注释（旧版 `:102-112`）一起去掉。
+- 验证：`tests/unit/core/test_sqlite_plan.py` **9 passed**、`ast.parse` 过；复核另外用真 SQLAlchemy engine
+  空库走完整条链路 —— `create_engine` → `setup_sqlite_performance(e)` → `with e.connect()` 读回
+  `cache_size=-8192`、`mmap_size=16777216`、`temp_store=2`、`journal_mode=wal`，证明 `plan.to_sql()`
+  确实挂在 connect 事件上生效。
+- 这一笔**不改容器任何东西**，不用重启（live 本来就是这版）。
+
+**写文档/判断性能时别写歪的两条（复核提的 caveat，不是 bug）：**
+
+1. `plan` 是在 `core/helpers/sqlite_config.py:83` 每次 `setup_sqlite_performance` 时按**当时**的库文件大小
+   算一次，listener 闭包一直用这一份 → 「按库大小规划」实际是「**每次进程启动算一次**」，
+   库后来涨 10 倍也不会重算，得重启。**不要写成「动态调整」。**
+2. `setup_sqlite_performance` 只对**之后新建**的连接生效。先连后 setup 会读回默认值
+   （`-2000 / 0 / 0`，正好反证）；所以 `db_factory.py:131-138` 那段「先注册监听器、再借连接」的顺序是对的。
+
+**测试缺口已补**：`tests/unit/core/test_sqlite_config_wiring.py`（41 行、2 条用例，复核后补的，尚未提交）：
+
+- `:26` `test_new_connection_gets_planned_pragmas` —— `create_engine` → `setup_sqlite_performance(e)` →
+  `with e.connect()` 读回 `cache_size` / `mmap_size` / `temp_store` / `journal_mode`，断言等于
+  `build_pragma_plan(e)` 算出的 plan（**不写死数字**，`.env` 改档位不误伤）；
+- `:36` `test_empty_db_falls_to_floor_values` —— 守住空库落到 8MB / 16MB 下限。
+- 跑数：与 `test_sqlite_plan.py` 一起 = **11 passed**（9 老 + 2 新）。
+- **反向验证**（证明它真能抓住这次漂移）：把 `sqlite_config.py` 临时换回 `730ae8f^` 旧版跑同一条 →
+  失败 `AssertionError: assert -2000 == -8192`；换回后 sha 仍是 `316ddf39bfac18fd`，`sqlite_config.py` 一字未动。
+
+（原先为什么缺：`test_sqlite_plan.py` 只测纯函数 `plan_pragmas` 的算术，`test_db_factory_pragma_order.py`
+是拿源码字符串比 `index()` —— 没有一条测「监听器真把三条 PRAGMA 设进了连接」。这次漂移能躺这么久，缺的正是它。）
 
 ## 独立问题：`获取聊天实体超时`（不是这次修的东西，别混账）
 
@@ -109,15 +136,24 @@ Telethon 1.42.0 的 `_keepalive_ping()` 发 `PingRequest`，而服务端只认 `
 - `16:21:47` 那批「超时 14 个 chat_id / 冷却 1 次档」发生时，**没有任何断开告警**。
 - 分布很集中：`12-04` 298 次、`12-05` 223 次（两天占 69%），`19 点` 这小时就 407 次。
   像是某批 chat_id 一次性被拉取时的集中失败（限流或会话失效），不是均匀的底层抖动。
-- 重启后 `16:32:33 → 16:37:28`：**0 次**。
-- **24 h 后要查**：`16:32:33` 之后的出现次数（@coder 要，用来确认它有没有随断连一起消失）。
-  如果还有，往下追 `api_optimization` 那批超时对应的 chat_id 清单有没有交集。
+- 重启后 `16:32:33 → 16:37:28`（5 分钟）内 **0 次** —— 但拉长到 `16:32:33 → 22:08:25`（5 小时 36 分）
+  就有 **24 次**，同期断连 0 条。**已确认与断连无关，是独立问题**，要不要追由主人定。
+- 形态：`16:42` 14 个 chat_id → `16:52` 10 → `17:02` 6 → `17:12` 2，冷却从 120 → 240 → 480 → 960 s 一路翻倍；
+  `19 点` 那小时又刷了 20 条。同时段还有若干 `获取聊天统计 性能警告 - Time: 5.00x`（同样卡在 5 s 线上），
+  说明是**这批 chat_id 的实体解析**在超时，不是链路断。
+- 反复点名的 chat_id：`1285760920`（3 次）、`1944314890`、`1741721818`、`1249729895`、`1423426722`、
+  `7576901026`、`1550015070`、`1410619829`。
+- 代码路径（复核指到的入口）：`services/network/api_optimization.py:130-151` ——
+  `asyncio.wait_for(client.get_entity(chat_id), 5.0)`，超时后进负缓存 + 指数退避
+  （TTL 120 s 起、上限 6 h，`fails` 每失败一次 +1，所以冷却会 120→240→480→960）。
+  要追就从这里进：先看这批 chat_id 是否已被移出 / 账号无权读取。
 
 ## 待补
 
 24 h 读数：**从 `16:32:33` 起算**（重启会把观测钟归零，`16:11:42` 那段不接）。
-数完后把 `Server closed the connection` 与 `[ERROR]/[CRITICAL]` 的数字写回 `CHANGELOG.md`，
-替换那里两条的「>4 分钟 / 10.1 分钟」。本页的 hash / 字节数已是最新，只需补 24 h 与超时条数。
+目前最新已记到 `22:08:25`（5 h 36 min：断连 0、ERROR/CRITICAL 0、超时 24）。
+到 `16:32:33` 满 24 h 时，把 `Server closed the connection`、`[ERROR]/[CRITICAL]`、`获取聊天实体超时`
+三个数字写回 `CHANGELOG.md`，替换那里两条的「>4 分钟 / 10.1 分钟」。本页 hash / 字节数已是最新。
 
 ## 与本次无关、但日志里刷屏的两条（别混进来修）
 

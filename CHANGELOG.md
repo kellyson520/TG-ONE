@@ -26,7 +26,7 @@
   - 离线单测 `tests/unit/test_telegram_keepalive.py` 7 passed（`pytest --noconftest`，conftest 要全量依赖）。
   - 部署一致性：容器内 `/main.py` sha256 `dffa01bc…`、`/core/helpers/telegram_keepalive.py` `c1ddcab2…`，
     与 `17d338f` 逐字节相同。
-  - **待补**：24 h 复测数字（目前只有 10 分钟量级），补完后替换上面两条里的时长。
+  - **待补**：24 h 复测数字（`16:32:33` 起，现已记到 5 h 36 min），满点后替换上面两条里的时长。
     观测从 `16:32:33`（`ccd3ef3` 那次重启）起算 —— 重启会把观测钟归零，`16:11:42` 那段不能接上去凑时长。
 - **复核后追加的加固**（`ccd3ef3`，已部署）：
   - `disconnect_delay` 默认 75 → 120：`_keepalive_loop` 60 s 一轮里还串着 `_save_states_and_entities()` +
@@ -39,17 +39,26 @@
   `/core/helpers/telegram_keepalive.py` sha256 `761805b3…`，回读逐字节 MATCH 后才 `kill` → offline +18 s → `start`；
   `16:32:33` 打出 `✅ 引导序列完成`。此后到 `16:37:28`：断连 0 条、`[ERROR]/[CRITICAL]` 0 条、telethon WARNING 0 条
   （按 `90.002 s` 老节奏这 5 分钟本该断 3 次左右）；`cache.db-wal` 推到 `16:35:50` → 进程真在跑。
+- **长时读数（`16:32:33 → 22:08:25`，5 小时 36 分）**：断连 **0 条**（老节奏该断 ~220 次）、
+  `[ERROR]/[CRITICAL]` 0 / 0；同期 `获取聊天实体超时` **24 次** —— 断连没了它还在，见下。
 - **已知遗留**：
   - 「装没装上」在日志里仍看不见：线上 `.env` 是 `LOG_KEY_ONLY=true`，成功那条 info 被过滤，
     得把 `Keepalive` 加进 `LOG_ALLOW_PATTERNS`（改的是容器 `.env`，不在仓库里）。
   - 单测文件已在 `ccd3ef3` 入库（`tests/unit/test_telegram_keepalive.py`，87 行）。
   - 整棵 live 树 vs `main` 的逐文件对比已做（容器 526 文件 / 76 目录）：只 live 有的 25 个都是凭据 / 日志 /
     历史补丁包（不该进库），只 repo 有的 1120 个是 `.agent/skills` / `docs` / `tests` / `.github`（不随 tarball 部署），
-    大小不一致 6 个里只有 `core/helpers/sqlite_config.py` 是语义漂移 ——
-    **live 在跑 `plan.to_sql()` 的档位规划，main 还挂着「先在 1G / 12G 两档库验证再上」的待办。
-    待主人决定：结案提回 main，还是先留着。本次两边都没动。**
+    大小不一致 6 个里只有 `core/helpers/sqlite_config.py` 是语义漂移 —— **已在 `730ae8f` 结案**：
+    主人指令「同步到 main」，把**线上正在跑的那版**收回 main（容器 sha256 `316ddf39…`，5315 B 逐字节一致），
+    `plan.to_sql()` 的三项 PRAGMA 挂 connect 事件生效（`test_sqlite_plan.py` 9 passed，复核用真 engine 读回
+    `cache_size=-8192` / `mmap_size=16777216` / `temp_store=2`）。**这笔不动容器，不用重启。**
+    两条别写歪：`plan` 只在每次进程启动时按当时库大小算一次（不是动态调整）；setup 只对之后新建的连接生效。
+    测试缺口也已补：`tests/unit/core/test_sqlite_config_wiring.py`（41 行、2 用例，与 `test_sqlite_plan.py` 一起
+    **11 passed**）；反向验证把 `sqlite_config.py` 换回 `730ae8f^` 旧版跑同一条会失败 `-2000 != -8192`。
   - 独立问题、不算在这次账上：`获取聊天实体超时` 13 天 753 次，仅 19 次（2.5%）落在断连前 60 s 内；
-    `16:21:47` 那批 14 个 chat_id 超时的时候没有任何断开告警；重启后 0 次。详见运维文档。
+    `16:21:47` 那批 14 个 chat_id 超时的时候没有任何断开告警。断连修掉后 5.6 小时里仍出现 **24 次**
+    （`16:42` 14 个 → `16:52` 10 → `17:02` 6 → `17:12` 2，冷却 120→240→480→960 s 翻倍），
+    入口 `services/network/api_optimization.py:130-151`：`get_entity` 5 s 超时后进负缓存 + 指数退避。
+    追不追由主人定。
 
 ## 📅 2026-12-05 更新摘要
 
