@@ -26,7 +26,8 @@
   - 离线单测 `tests/unit/test_telegram_keepalive.py` 7 passed（`pytest --noconftest`，conftest 要全量依赖）。
   - 部署一致性：容器内 `/main.py` sha256 `dffa01bc…`、`/core/helpers/telegram_keepalive.py` `c1ddcab2…`，
     与 `17d338f` 逐字节相同。
-  - **待补**：24 h 复测数字（`16:32:33` 起，现已记到 5 h 36 min），满点后替换上面两条里的时长。
+  - **待补**：24 h 复测数字（`16:32:33` 起，现已记到 7 h 04 min），满点后替换上面两条里的时长；
+    超时那条按「行数 / chat_id 级次数」两个数一起报。
     观测从 `16:32:33`（`ccd3ef3` 那次重启）起算 —— 重启会把观测钟归零，`16:11:42` 那段不能接上去凑时长。
 - **复核后追加的加固**（`ccd3ef3`，已部署）：
   - `disconnect_delay` 默认 75 → 120：`_keepalive_loop` 60 s 一轮里还串着 `_save_states_and_entities()` +
@@ -40,7 +41,12 @@
   `16:32:33` 打出 `✅ 引导序列完成`。此后到 `16:37:28`：断连 0 条、`[ERROR]/[CRITICAL]` 0 条、telethon WARNING 0 条
   （按 `90.002 s` 老节奏这 5 分钟本该断 3 次左右）；`cache.db-wal` 推到 `16:35:50` → 进程真在跑。
 - **长时读数（`16:32:33 → 22:08:25`，5 小时 36 分）**：断连 **0 条**（老节奏该断 ~220 次）、
-  `[ERROR]/[CRITICAL]` 0 / 0；同期 `获取聊天实体超时` **24 次** —— 断连没了它还在，见下。
+  `[ERROR]/[CRITICAL]` 0 / 0；同期 `获取聊天实体超时` 累计 24 行 —— 断连没了它还在，见下。
+- **再拉长（`16:32:33 → 23:36`，7 小时 04 分）**：断连 **0 条**（按旧间隔约该断 280 次）、ERROR/CRITICAL 0 / 0、
+  `源消息确实不存在` 3；超时仍是那 **24 行 / 214 chat_id 级**（与 22:08 同一批日志行，没有新增，全部截至 `19:01:52`）。
+  进程证据：`resources.uptime = 25459318 ms = 7.07 h`、`cache.db-wal` → `23:36:34` / `forward.db-wal` → `23:33:02` /
+  `hotwords.db-wal` → `23:35:01`；`app.log` 停在 `22:08:25` 静默 1.5 h 不是卡死（WAL 还在走，这段时间没有 WARNING 级输出）；
+  内存 468 MB → 315 MB，uptime 连续 = 同一进程。
 - **已知遗留**：
   - 「装没装上」在日志里仍看不见：线上 `.env` 是 `LOG_KEY_ONLY=true`，成功那条 info 被过滤，
     得把 `Keepalive` 加进 `LOG_ALLOW_PATTERNS`（改的是容器 `.env`，不在仓库里）。
@@ -55,10 +61,16 @@
     测试缺口也已补：`tests/unit/core/test_sqlite_config_wiring.py`（41 行、2 用例，与 `test_sqlite_plan.py` 一起
     **11 passed**）；反向验证把 `sqlite_config.py` 换回 `730ae8f^` 旧版跑同一条会失败 `-2000 != -8192`。
   - 独立问题、不算在这次账上：`获取聊天实体超时` 13 天 753 次，仅 19 次（2.5%）落在断连前 60 s 内；
-    `16:21:47` 那批 14 个 chat_id 超时的时候没有任何断开告警。断连修掉后 5.6 小时里仍出现 **24 次**
-    （`16:42` 14 个 → `16:52` 10 → `17:02` 6 → `17:12` 2，冷却 120→240→480→960 s 翻倍），
-    入口 `services/network/api_optimization.py:130-151`：`get_entity` 5 s 超时后进负缓存 + 指数退避。
-    追不追由主人定。
+    `16:21:47` 那批 14 个 chat_id 超时的时候没有任何断开告警。断连修掉后 7 小时里仍是
+    **24 行 / 214 个 chat_id 级**（**口径：24 是日志行数，不是 chat_id 数**），两段彼此无关 ——
+    `16:42→17:12` 是同一批 14 个在退避（fails 1→2→3→4，冷却 120→240→480→960 s），
+    `19:00:07→19:01:52` 是另一批 **20 行 / 182 个**、全 fails=1、TTL 120 s。
+    两段随后都没再报（17:32 / 19:03 重试无新记录）→ 更像那轮成功了，形态是「一批批出现、自行消失」，
+    不是「一批永久坏掉的 chat_id」。入口 `services/network/api_optimization.py:130-151`（`get_entity` 5 s 超时 +
+    负缓存指数退避）；19:00 那批的触发器未定到，候选是 `core/helpers/event_optimization.py:106-108` 的
+    ChatAction → `create_task(get_chat_statistics)` 与 `api_optimization.py:397-400` 无并发上限的 `asyncio.gather`，
+    且 `get_entity` 不在 `_api_semaphore` 里（信号量只包 `GetFullChannelRequest`，`:173-176`）。
+    最小改动是给 `get_entity` / gather 加并发上限，**是行为改动，等主人点头**；不追也不影响这次修复。
 
 ## 📅 2026-12-05 更新摘要
 
