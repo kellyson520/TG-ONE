@@ -17,7 +17,7 @@
   只替换 `sender._keepalive_ping` 发出的请求类型（`PingDelayDisconnectRequest(rnd_id, 120)`），
   `_ping` / `_start_reconnect` 的簿记完全沿用 Telethon 原实现，不另造状态机；幂等，失败只告警不拦启动。
   `main.py` 在两个 client 建好之后各装一次。
-- **验证**（部署后读数 + 复核独立读数，两次分开记）：
+- **验证**（前一版 `17d338f` 的两组读数，已作废，留档供对照；当前读数见下面「部署（`ccd3ef3`）」）：
   - `16:11:42` 容器重启完成（`✅ 引导序列完成`），此后 `>4` 分钟 **0 条**断开告警
     （改前每 90 s 一条），`[ERROR]/[CRITICAL]` 也是 `0`；`cache.db-wal` / `hotwords.db-wal` 仍在推进，
     说明进程真在跑，不是只看容器状态。
@@ -27,19 +27,29 @@
   - 部署一致性：容器内 `/main.py` sha256 `dffa01bc…`、`/core/helpers/telegram_keepalive.py` `c1ddcab2…`，
     与 `17d338f` 逐字节相同。
   - **待补**：24 h 复测数字（目前只有 10 分钟量级），补完后替换上面两条里的时长。
-    观测从**加固包那次重启之后**起算 —— 重启会把观测钟归零，`16:11:42` 那段不能接上去凑时长。
-- **复核后追加的加固**（`17d338f` 之后、随下一次部署生效）：
+    观测从 `16:32:33`（`ccd3ef3` 那次重启）起算 —— 重启会把观测钟归零，`16:11:42` 那段不能接上去凑时长。
+- **复核后追加的加固**（`ccd3ef3`，已部署）：
   - `disconnect_delay` 默认 75 → 120：`_keepalive_loop` 60 s 一轮里还串着 `_save_states_and_entities()` +
     `session.save()`（`telethon/client/updates.py:485-530`），75 只剩 15 s 余量；该字段只决定服务端多久关连接，
     不影响 60 s 的 pong 检测。
   - `main.py` 检查 `install_keepalive_ping()` 的返回值，装不上走 `logger.error`（原先返回值被直接丢掉）。
   - `main.py` keepalive 段注释的「空闲 90 秒」措辞改成与本文一致。
-  - ⚠️ 上面那两条 sha256 属于 `17d338f` 那次部署，加固部署后要重算。
+  - ⚠️ 上面那两条 sha256 属于 `17d338f` 那次部署；当前容器是 `98c1028a…` / `761805b3…`，别再拿旧值对。
+- **部署（`ccd3ef3`）**：`17d338f..ccd3ef3  main -> main`；容器 `/main.py` sha256 `98c1028a…`、
+  `/core/helpers/telegram_keepalive.py` sha256 `761805b3…`，回读逐字节 MATCH 后才 `kill` → offline +18 s → `start`；
+  `16:32:33` 打出 `✅ 引导序列完成`。此后到 `16:37:28`：断连 0 条、`[ERROR]/[CRITICAL]` 0 条、telethon WARNING 0 条
+  （按 `90.002 s` 老节奏这 5 分钟本该断 3 次左右）；`cache.db-wal` 推到 `16:35:50` → 进程真在跑。
 - **已知遗留**：
   - 「装没装上」在日志里仍看不见：线上 `.env` 是 `LOG_KEY_ONLY=true`，成功那条 info 被过滤，
     得把 `Keepalive` 加进 `LOG_ALLOW_PATTERNS`（改的是容器 `.env`，不在仓库里）。
-  - 单测文件尚未提交（工作区里还是 `??`，随下次提交入库）。
-  - 整棵 live 树 vs `main` 的逐文件 hash 对比未做：本次只核了动过的两个文件。
+  - 单测文件已在 `ccd3ef3` 入库（`tests/unit/test_telegram_keepalive.py`，87 行）。
+  - 整棵 live 树 vs `main` 的逐文件对比已做（容器 526 文件 / 76 目录）：只 live 有的 25 个都是凭据 / 日志 /
+    历史补丁包（不该进库），只 repo 有的 1120 个是 `.agent/skills` / `docs` / `tests` / `.github`（不随 tarball 部署），
+    大小不一致 6 个里只有 `core/helpers/sqlite_config.py` 是语义漂移 ——
+    **live 在跑 `plan.to_sql()` 的档位规划，main 还挂着「先在 1G / 12G 两档库验证再上」的待办。
+    待主人决定：结案提回 main，还是先留着。本次两边都没动。**
+  - 独立问题、不算在这次账上：`获取聊天实体超时` 13 天 753 次，仅 19 次（2.5%）落在断连前 60 s 内；
+    `16:21:47` 那批 14 个 chat_id 超时的时候没有任何断开告警；重启后 0 次。详见运维文档。
 
 ## 📅 2026-12-05 更新摘要
 
