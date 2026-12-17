@@ -22,11 +22,14 @@ import logging
 logger = logging.getLogger(__name__)
 
 
-def install_keepalive_ping(client, disconnect_delay: int = 75) -> bool:
+def install_keepalive_ping(client, disconnect_delay: int = 120) -> bool:
     """让 `client` 的 keepalive 改发 ping_delay_disconnect。
 
     幂等；返回 True 表示已装上（或本来就装着）。幂等判断放在 sender 上，
     重连换不掉它，但进程重启会重装一次——两次都不出错。
+
+    disconnect_delay 默认 120：`_keepalive_loop` 名义 60s 一轮，循环体里还串着
+    状态落盘，75 只剩 15s 余量，卡一次就又断。
     """
     sender = getattr(client, "_sender", None)
     if sender is None:

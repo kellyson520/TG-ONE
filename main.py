@@ -262,13 +262,15 @@ async def main():
         sys.exit(1)
 
     # --- keepalive 走 ping_delay_disconnect ---
-    # Telethon 默认发普通 PingRequest，服务端不认它当心跳，空闲 90 秒后掐断连接、
-    # Telethon 静默重连、再 90 秒再断（实机 13 天 1269 次，重连窗口里任务全被重排）。
+    # Telethon 默认发普通 PingRequest，服务端不认它当心跳：连接建立后 90s 内没收到
+    # ping_delay_disconnect 就被关断，Telethon 静默重连、再 90s 再断（实机 13 天 1269 次，
+    # 重连窗口里任务全被重排）。
     try:
         from core.helpers.telegram_keepalive import install_keepalive_ping
 
         for _client in (user_client, bot_client):
-            install_keepalive_ping(_client)
+            if not install_keepalive_ping(_client):
+                logger.error("keepalive 补丁没装上: %s", type(_client).__name__)
     except Exception as _e:
         logger.error("安装 keepalive 补丁失败（不影响启动）: %s", _e, exc_info=True)
 

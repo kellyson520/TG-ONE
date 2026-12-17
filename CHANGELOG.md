@@ -1,22 +1,45 @@
 ## 📅 2026-12-17 更新摘要
 
-### 🩺 修：Telegram 空闲 90 秒就被掐断、静默重连循环
+### 🩺 修：连接建立后 90 s 内没收到 `ping_delay_disconnect` 就被 Telegram 关断（静默重连循环）
 
 - **现象**（nodaroo `us5` 上的 `tg` 容器，`/data/logs/app.log`，13 天 2.2 万行）：
   `1269` 条 `[WARNING][telethon.network.connection.connection] Server closed the connection: 0 bytes read on a total of 8 expected bytes`，
-  相邻两条**间隔恒定 90.002 s**，中间无任何业务日志；`12-16 08:00` 起连续 20+ 小时每小时 40 次。
+  相邻两条**间隔恒定 90.002 s**；这些间隔里基本没有业务日志（`12-16 08:00` 起连续 20+ 小时，
+  每小时 40 次）。触发条件不是「空闲」——`15:58:41` 有 worker 拉取、`15:58:49` 依然断。
   重连窗口里所有 API 调用都失败，`worker_service` 把任务重排（`task_rescheduled`），
   实机上表现为「偶发不回话 / 转发延迟」。
 - **根因**：Telethon 的 `MTProtoSender._keepalive_ping()` 发的是普通 `PingRequest`
-  (`ping#7abe77ec`)，服务端不认它当心跳，空闲 90 秒后主动断 TCP；真正用来告诉服务端
+  (`ping#7abe77ec`)，服务端不认它当心跳，连接建立后 90 s 内没收到 `ping_delay_disconnect`
+  就主动断 TCP；真正用来告诉服务端
   「我在，`disconnect_delay` 秒内别断」的是 `PingDelayDisconnectRequest` (`ping_delay_disconnect#a920bd7a`)，
   而这个 Telethon 版本里**一处都没有**（`mtprotosender.py` / `telegrambaseclient.py` / `connection.py` 全无引用）。
 - **修法**：新增 `core/helpers/telegram_keepalive.py` 的 `install_keepalive_ping(client)`，
-  只替换 `sender._keepalive_ping` 发出的请求类型（`PingDelayDisconnectRequest(rnd_id, 75)`），
+  只替换 `sender._keepalive_ping` 发出的请求类型（`PingDelayDisconnectRequest(rnd_id, 120)`），
   `_ping` / `_start_reconnect` 的簿记完全沿用 Telethon 原实现，不另造状态机；幂等，失败只告警不拦启动。
   `main.py` 在两个 client 建好之后各装一次。
-- **验证**：容器 `16:11:42` 重启完成（`✅ 引导序列完成`），此后 `>4` 分钟 **0 条**断开告警
-  （改前每 90 s 一条），`boot` 后 `[ERROR]/[CRITICAL]` 也为 `0`。
+- **验证**（部署后读数 + 复核独立读数，两次分开记）：
+  - `16:11:42` 容器重启完成（`✅ 引导序列完成`），此后 `>4` 分钟 **0 条**断开告警
+    （改前每 90 s 一条），`[ERROR]/[CRITICAL]` 也是 `0`；`cache.db-wal` / `hotwords.db-wal` 仍在推进，
+    说明进程真在跑，不是只看容器状态。
+  - 复核读数 `16:21:47`（重启后 10.1 分钟）：`Server closed the connection` 0 条、telethon WARNING 0 条、
+    `[ERROR]/[CRITICAL]` 0 条 —— 按 90.002 s 的老节奏这 10 分钟里本该断 6 次。
+  - 离线单测 `tests/unit/test_telegram_keepalive.py` 7 passed（`pytest --noconftest`，conftest 要全量依赖）。
+  - 部署一致性：容器内 `/main.py` sha256 `dffa01bc…`、`/core/helpers/telegram_keepalive.py` `c1ddcab2…`，
+    与 `17d338f` 逐字节相同。
+  - **待补**：24 h 复测数字（目前只有 10 分钟量级），补完后替换上面两条里的时长。
+    观测从**加固包那次重启之后**起算 —— 重启会把观测钟归零，`16:11:42` 那段不能接上去凑时长。
+- **复核后追加的加固**（`17d338f` 之后、随下一次部署生效）：
+  - `disconnect_delay` 默认 75 → 120：`_keepalive_loop` 60 s 一轮里还串着 `_save_states_and_entities()` +
+    `session.save()`（`telethon/client/updates.py:485-530`），75 只剩 15 s 余量；该字段只决定服务端多久关连接，
+    不影响 60 s 的 pong 检测。
+  - `main.py` 检查 `install_keepalive_ping()` 的返回值，装不上走 `logger.error`（原先返回值被直接丢掉）。
+  - `main.py` keepalive 段注释的「空闲 90 秒」措辞改成与本文一致。
+  - ⚠️ 上面那两条 sha256 属于 `17d338f` 那次部署，加固部署后要重算。
+- **已知遗留**：
+  - 「装没装上」在日志里仍看不见：线上 `.env` 是 `LOG_KEY_ONLY=true`，成功那条 info 被过滤，
+    得把 `Keepalive` 加进 `LOG_ALLOW_PATTERNS`（改的是容器 `.env`，不在仓库里）。
+  - 单测文件尚未提交（工作区里还是 `??`，随下次提交入库）。
+  - 整棵 live 树 vs `main` 的逐文件 hash 对比未做：本次只核了动过的两个文件。
 
 ## 📅 2026-12-05 更新摘要
 
