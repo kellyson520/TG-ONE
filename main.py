@@ -261,6 +261,17 @@ async def main():
         logger.critical(f"客户端初始化失败: {e}。请检查 API_ID/API_HASH/SESSION_DIR 配置。")
         sys.exit(1)
 
+    # --- keepalive 走 ping_delay_disconnect ---
+    # Telethon 默认发普通 PingRequest，服务端不认它当心跳，空闲 90 秒后掐断连接、
+    # Telethon 静默重连、再 90 秒再断（实机 13 天 1269 次，重连窗口里任务全被重排）。
+    try:
+        from core.helpers.telegram_keepalive import install_keepalive_ping
+
+        for _client in (user_client, bot_client):
+            install_keepalive_ping(_client)
+    except Exception as _e:
+        logger.error("安装 keepalive 补丁失败（不影响启动）: %s", _e, exc_info=True)
+
     # 4. 运行会话向导检测 (新增)
     from core.session_wizard import session_wizard
     if not await session_wizard.ensure_session():

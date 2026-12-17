@@ -1,3 +1,23 @@
+## 📅 2026-12-17 更新摘要
+
+### 🩺 修：Telegram 空闲 90 秒就被掐断、静默重连循环
+
+- **现象**（nodaroo `us5` 上的 `tg` 容器，`/data/logs/app.log`，13 天 2.2 万行）：
+  `1269` 条 `[WARNING][telethon.network.connection.connection] Server closed the connection: 0 bytes read on a total of 8 expected bytes`，
+  相邻两条**间隔恒定 90.002 s**，中间无任何业务日志；`12-16 08:00` 起连续 20+ 小时每小时 40 次。
+  重连窗口里所有 API 调用都失败，`worker_service` 把任务重排（`task_rescheduled`），
+  实机上表现为「偶发不回话 / 转发延迟」。
+- **根因**：Telethon 的 `MTProtoSender._keepalive_ping()` 发的是普通 `PingRequest`
+  (`ping#7abe77ec`)，服务端不认它当心跳，空闲 90 秒后主动断 TCP；真正用来告诉服务端
+  「我在，`disconnect_delay` 秒内别断」的是 `PingDelayDisconnectRequest` (`ping_delay_disconnect#a920bd7a`)，
+  而这个 Telethon 版本里**一处都没有**（`mtprotosender.py` / `telegrambaseclient.py` / `connection.py` 全无引用）。
+- **修法**：新增 `core/helpers/telegram_keepalive.py` 的 `install_keepalive_ping(client)`，
+  只替换 `sender._keepalive_ping` 发出的请求类型（`PingDelayDisconnectRequest(rnd_id, 75)`），
+  `_ping` / `_start_reconnect` 的簿记完全沿用 Telethon 原实现，不另造状态机；幂等，失败只告警不拦启动。
+  `main.py` 在两个 client 建好之后各装一次。
+- **验证**：容器 `16:11:42` 重启完成（`✅ 引导序列完成`），此后 `>4` 分钟 **0 条**断开告警
+  （改前每 90 s 一条），`boot` 后 `[ERROR]/[CRITICAL]` 也为 `0`。
+
 ## 📅 2026-12-05 更新摘要
 
 ### 🏗️ v1.4.0: 发送通道抽象层（为多通道 / 多账号扩容铺路）
