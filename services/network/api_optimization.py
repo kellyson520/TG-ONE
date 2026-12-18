@@ -32,11 +32,20 @@ class TelegramAPIOptimizer:
     # 线上日志：定时任务每 600s 跑一轮，而旧冷却只有 120s，等于每次都重试，
     # 每次都赔 5 秒 get_entity 超时 → 每轮白等 30 秒。
     _NEGATIVE_CACHE_MAX_TTL: float = 21600.0
+    # global api 并发上限（GetFullChannelRequest / GetUsersRequest）
+    _API_CONCURRENCY: int = 10
+    # get_entity 解析的并发上限：单独一条信号量，绝不与 _api_semaphore 嵌套 acquire。
+    # 线上 16:32–23:36 这段 `获取聊天实体超时` 是 24 行 / 214 个 chat_id 级，
+    # 其中 19:00–19:01 那 20 行 / 182 个是一次批量统计把 182 个 get_entity 同时发出去，
+    # 每个都只给 5s，挤在同一条 MTProto 连接上谁也拿不到响应 → 全超时。
+    _ENTITY_CONCURRENCY: int = 10
 
     def __init__(self, client: TelegramClient):
         self.client = client
         # 全局 API 并发信号量，限制同时进行的官方 API 请求数，防止惊群与触发 Flood Wait
-        self._api_semaphore = asyncio.Semaphore(10)
+        self._api_semaphore = asyncio.Semaphore(self._API_CONCURRENCY)
+        # 实体解析信号量：和 _api_semaphore 是两条独立的路，互不嵌套，不会互相死锁
+        self._entity_semaphore = asyncio.Semaphore(self._ENTITY_CONCURRENCY)
         # 负反馈缓存：{ str(chat_id): (last_fail_timestamp, ttl) }，超时/永久失效的 ID 进入此缓存
         self._negative_cache: Dict[str, Tuple[float, float]] = {}
         # 连续失败次数，用来算指数退避的档位
@@ -133,10 +142,15 @@ class TelegramAPIOptimizer:
         fails_before = self._neg_fail_counts.get(chat_id_key, 0)
         entity_timeout = 5.0 if fails_before == 0 else self._RETRY_TIMEOUT
         try:
-            # 获取聊天实体，超时保护，防止 DNS 或挂起问题
-            chat_entity = await asyncio.wait_for(
-                self.client.get_entity(chat_id), timeout=entity_timeout
-            )
+            # 获取聊天实体，超时保护，防止 DNS 或挂起问题。
+            # [FIX] 解析走 _entity_semaphore：get_multiple_chat_statistics 的 gather 没有
+            # 并发上限，一轮 182 个 chat_id 会同时 get_entity。限流后排队等槽位的时间
+            # 不计入 entity_timeout（计时从拿到槽位开始），所以不会因为排队而误判超时。
+            # 这里只 acquire _entity_semaphore，不碰 _api_semaphore，两条路不嵌套。
+            async with self._entity_semaphore:
+                chat_entity = await asyncio.wait_for(
+                    self.client.get_entity(chat_id), timeout=entity_timeout
+                )
         except asyncio.TimeoutError:
             # [FIX] 指数退避：连续失败越多次，冷却越久（120s 起，上限 6h），
             # 这样已退群/私有的 chat_id 不会每轮定时任务都赔一次超时。

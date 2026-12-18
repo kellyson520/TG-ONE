@@ -165,6 +165,8 @@ jobs:
             tests/unit/services/test_ai_service.py \
             tests/unit/middlewares/test_ai_middleware.py \
             tests/unit/utils/test_unified_sender.py \
+            tests/unit/services/network/test_get_entity_concurrency.py \
+            tests/unit/services/test_source_gone_and_permanent_failures.py \
             tests/unit/utils/db/test_backup.py \
             -m "not stress and not slow" \
             --strict-markers \
