@@ -17,6 +17,54 @@ from core.helpers.forward_recorder import forward_recorder
 
 logger = logging.getLogger(__name__)
 
+
+class _PermanentFailureLimiter:
+    """永久失败的日志聚合：同一个错误 5 分钟内只报一条，其余次数合并进下一条。
+
+    线上 12-12 的一条 `MessageIdInvalid` 让 sender 打了两条 ERROR
+    （「发送任务失败」+「规则推送失败」），pipeline 每层再各打一条，单次失败
+    18 行 ERROR、直接触发 PROD_LOG_ERR_BURST。永久失败是业务结果（源消息被删 /
+    目标拒收 / 无权限），不是 bug，所以：降到 WARNING + 按 (错误类型, 错误文本) 聚合，
+    被压掉的次数不丢，只是换个说法。
+    """
+
+    def __init__(self, interval: float = 300.0):
+        self.interval = interval
+        self._last: dict = {}
+        self._suppressed: dict = {}
+        self._total: dict = {}
+
+    def should_log(self, key) -> tuple:
+        now = time.time()
+        self._total[key] = self._total.get(key, 0) + 1
+        last = self._last.get(key, 0.0)
+        if now - last >= self.interval:
+            suppressed = self._suppressed.pop(key, 0)
+            self._last[key] = now
+            return True, suppressed
+        self._suppressed[key] = self._suppressed.get(key, 0) + 1
+        return False, 0
+
+    def total(self, key) -> int:
+        return self._total.get(key, 0)
+
+
+_permanent_failure_limiter = _PermanentFailureLimiter(300.0)
+
+
+def _log_permanent_send_failure(error) -> None:
+    """永久发送失败的唯一日志出口（WARNING + 聚合）。"""
+    key = (type(error).__name__, str(error)[:160])
+    should_log, suppressed = _permanent_failure_limiter.should_log(key)
+    if not should_log:
+        return
+    merged = f"；近 5 分钟另有 {suppressed} 次同类失败已合并" if suppressed else ""
+    logger.warning(
+        f"❌ [发送器] 规则推送失败(永久，不再重试): {error}"
+        f"（同类累计 {_permanent_failure_limiter.total(key)}{merged}）"
+    )
+
+
 def _is_retryable_send_error(error: Exception) -> bool:
     if isinstance(error, (FloodWaitException, TransientError)):
         return True
@@ -99,7 +147,12 @@ class SenderMiddleware(Middleware):
                 results.append(_exc if _exc is not None else _t.result())
             errors = [r for r in results if isinstance(r, BaseException)]
             for _err in errors:
-                logger.error(f"❌ [发送器] 规则推送失败: {_err!r}")
+                if isinstance(_err, PermanentError):
+                    # 永久失败（源消息被删 / 目标拒收 / 无权限）是业务结果，不是 bug：
+                    # 降到 WARNING 并聚合，别让一次失败刷出一串 ERROR。
+                    _log_permanent_send_failure(_err)
+                else:
+                    logger.error(f"❌ [发送器] 规则推送失败: {_err!r}")
             if errors:
                 # [FIX] 可重试的优先抛出，让 worker 走 retry；其余也必须抛，不能静默
                 for _err in errors:
@@ -136,16 +189,25 @@ class SenderMiddleware(Middleware):
                 raise TransientError(f"send outcome missing: rule={rule.id} target={target_id}")
             if not outcome.get('ok'):
                 exc = outcome.get('exc') or RuntimeError('send failed without exception detail')
-                logger.error(
-                    f"❌ [发送器] 发送任务失败: 规则ID={rule.id}, 目标={target_id}, 错误={exc}"
-                )
-                if isinstance(exc, (FloodWaitException, TransientError, PermanentError)):
+                if isinstance(exc, PermanentError):
+                    # 永久失败：日志由 process() 统一聚合输出（WARNING），这里不重复打
+                    raise exc
+                if isinstance(exc, (FloodWaitException, TransientError)):
+                    logger.error(
+                        f"❌ [发送器] 发送任务失败: 规则ID={rule.id}, 目标={target_id}, 错误={exc}"
+                    )
                     raise exc
                 if _is_retryable_send_error(exc):
+                    logger.error(
+                        f"❌ [发送器] 发送任务失败: 规则ID={rule.id}, 目标={target_id}, 错误={exc}"
+                    )
                     raise TransientError(str(exc)) from exc
                 # [FIX] 非可重试错误（400/403/ChatWriteForbidden/ChannelPrivate）必须上抛。
                 # 原来这里直接落到函数末尾隐式 return None，worker 会把任务标成 completed，
                 # 用户永远不知道这条消息没发出去。
+                # 这类是**永久业务结果**（Telegram 明确拒绝这条消息），不是 bug：
+                # 统一转成 PermanentError 交给 process() 按 WARNING 聚合输出，
+                # 不再在这里打 ERROR（一次失败一条 ERROR + pipeline 每层一条 = 线上 18 行）。
                 raise PermanentError(
                     f"send failed rule={rule.id} target={target_id}: {exc}"
                 ) from exc
@@ -361,9 +423,14 @@ class SenderMiddleware(Middleware):
 
             for c in ctxs:
                 if int(c.message_id) in failed_ids:
+                    # 带上 rule/target/消息ID：聚合后的 WARNING 只有这一条能说明「谁没发出去」，
+                    # 光有 Telethon 的报错文本看不出是哪条规则、哪条消息。
                     c.metadata[_outcome_key(rule)] = {
                         'ok': False,
-                        'exc': PermanentError(str(failed_ids[int(c.message_id)])),
+                        'exc': PermanentError(
+                            f"send failed rule={rule.id} target={target_id} "
+                            f"msg={c.message_id}: {failed_ids[int(c.message_id)]}"
+                        ),
                         'mode': 'forward',
                         'channel': channel,
                     }

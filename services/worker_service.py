@@ -20,14 +20,19 @@ logger = get_logger(__name__)
 class _SourceUnreachableTracker:
     """识别「这个会话根本取不到源消息」，并进入冷却，不再浪费 API 调用。
 
-    线上形态：某些会话账号已退出/被限制（Telethon 侧就是 ChannelPrivateError，
-    或者 get_messages 全 None），但监听器仍会收到事件 → 每条消息建任务 →
-    worker 逐条 get_messages → 全部永久失败。一小时内出现过 240 条同类告警、
-    917 个 failed 任务。这里做两件事：
+    线上形态：某些会话账号已退出/被限制（Telethon 侧就是 ChannelPrivateError
+    这类**访问级** RPC 失败），但监听器仍会收到事件 → 每条消息建任务 →
+    worker 逐条 get_messages → 全部失败。这里做两件事：
 
-    1. 连续 miss 达到阈值（默认 5 次）→ 判定「源不可达」，冷却 15 分钟；
+    1. 连续 access-miss 达到阈值（默认 5 次）→ 判定「源不可达」，冷却 15 分钟；
     2. 冷却期内**不再调 Telegram**，任务立刻以明确原因失败，并只报一条 ERROR
        （带次数与提示），把「反复尝试」变成「一次说清」。
+
+    [FIX] 只统计「会话级访问失败」。历史版本把 `get_messages` **成功返回**、
+    但那条消息已经不存在也当成 miss：线上 13 天 5237 条「源消息确实不存在」，
+    chat -1002146561116 因此被误判 11 次、每次冷却 15 分钟 —— 冷却期内该会话的
+    **正常**新消息全被成批判失败（消息被删是日常业务结果，不是会话不可达）。
+    现在「消息不存在」只走计数 + 低频日志，不再参与冷却判定；成功响应会清账。
     """
 
     def __init__(self, threshold: int = 5, window: float = 600.0, cooldown: float = 900.0):
@@ -36,7 +41,7 @@ class _SourceUnreachableTracker:
         self.cooldown = cooldown
         self._hits: dict = {}        # chat_id -> [timestamps]
         self._cooldown_until: dict = {}
-        self._pending_fail: dict = {}
+        self._skipped: dict = {}     # chat_id -> 冷却期内被直接判失败的任务数
 
     def _prune(self, chat_id, now):
         hits = [t for t in self._hits.get(chat_id, []) if now - t <= self.window]
@@ -55,42 +60,52 @@ class _SourceUnreachableTracker:
         return False
 
     def record_miss(self, chat_id) -> tuple:
-        """记一次 miss。返回 (是否刚进入冷却, 窗口内次数)。"""
+        """记一次「会话访问失败」。返回 (是否刚进入冷却, 窗口内次数)。"""
         now = time.time()
         hits = self._prune(chat_id, now)
         hits.append(now)
         self._hits[chat_id] = hits
         if len(hits) >= self.threshold and not self.in_cooldown(chat_id):
             self._cooldown_until[chat_id] = now + self.cooldown
-            self._pending_fail[chat_id] = len(hits)
             return True, len(hits)
         return False, len(hits)
 
-    def record_success(self, chat_id) -> None:
-        """取到消息就清账：之前偶发的 miss 不算数。"""
+    def record_skipped(self, chat_id) -> int:
+        """冷却期内被跳过（没请求 Telegram 就判失败）一条任务，返回累计条数。"""
+        count = self._skipped.get(chat_id, 0) + 1
+        self._skipped[chat_id] = count
+        return count
+
+    def record_success(self, chat_id) -> int:
+        """会话确实可达 → 清账，并返回冷却期内被跳过的任务数（0 表示没冷却过）。"""
+        skipped = self._skipped.pop(chat_id, 0)
         self._hits.pop(chat_id, None)
         self._cooldown_until.pop(chat_id, None)
-        self._pending_fail.pop(chat_id, None)
+        return skipped
 
 
 _source_unreachable = _SourceUnreachableTracker()
 
 
 class _ChatLogLimiter:
-    """按 chat 聚合重复告警。
+    """按 chat 聚合重复告警/计数。
 
     线上每小时 300+ 条「源消息确实不存在」，一个会话就占 240 条 —— 同一条事实
     在刷屏，真正的异常反而被淹掉。这里每个 chat 每 interval 秒只放行一次，
     并把期间被压掉的次数一起报出来（不丢信息，只是换了个说法）。
+    另外累计每个 key 的总次数（`total()`），日志里带上，降级成 INFO 之后
+    仍然能量化「到底删了多少条」。
     """
 
     def __init__(self, interval: float = 300.0):
         self.interval = interval
         self._last: dict = {}
         self._suppressed: dict = {}
+        self._total: dict = {}
 
     def should_log(self, key) -> tuple:
         now = time.time()
+        self._total[key] = self._total.get(key, 0) + 1
         last = self._last.get(key, 0.0)
         if now - last >= self.interval:
             suppressed = self._suppressed.pop(key, 0)
@@ -99,9 +114,14 @@ class _ChatLogLimiter:
         self._suppressed[key] = self._suppressed.get(key, 0) + 1
         return False, 0
 
+    def total(self, key) -> int:
+        return self._total.get(key, 0)
 
-_source_miss_limiter = _ChatLogLimiter(300.0)
 
+# 「源消息已不存在」是正常业务结果，按 30 分钟/chat 聚合成一条 INFO
+_source_gone_limiter = _ChatLogLimiter(1800.0)
+# 永久失败（业务结果，不是 bug）按 (错误类型, 错误文本) 聚合
+_permanent_failure_limiter = _ChatLogLimiter(300.0)
 
 
 # 这些异常重试无意义，属于"这条消息本来就不该发出去"，按预期失败处理
@@ -111,11 +131,34 @@ _EXPECTED_SKIP_ERRORS = (
     'UserBannedInChannelError', 'ChatAdminRequiredError', 'PeerIdInvalidError',
 )
 
+# 「这个会话本身读不到」—— 会话级访问失败，才够格进 15 分钟冷却。
+# 注意不含 MessageIdInvalidError：那条错误说的是单条消息没了，会话仍可达。
+_CHAT_ACCESS_ERRORS = (
+    'ChannelPrivateError', 'ChannelInvalidError', 'ChannelPublicGroupNa',
+    'ChatAdminRequiredError', 'UserBannedInChannelError', 'PeerIdInvalidError',
+)
+
 
 def _is_expected_skip_error(e: BaseException) -> bool:
     """按类名判断（避免 telethon 版本差异导致 import 失败）。"""
     names = {c.__name__ for c in type(e).__mro__}
     return bool(names & set(_EXPECTED_SKIP_ERRORS))
+
+
+def _is_chat_access_error(e: BaseException) -> bool:
+    """是不是「会话访问不到」这类错误（判断依据同 `_is_expected_skip_error`）。"""
+    names = {c.__name__ for c in type(e).__mro__}
+    return bool(names & set(_CHAT_ACCESS_ERRORS))
+
+
+def _note_chat_reachable(chat_id) -> None:
+    """请求成功 = 会话可达：清掉访问失败的账，并把冷却期内跳过的条数报出来。"""
+    skipped = _source_unreachable.record_success(chat_id)
+    if skipped:
+        logger.warning(
+            "[Fetch] chat=%s 会话恢复可访问；「会话不可访问」冷却期内被跳过的 %d 条任务已判失败",
+            chat_id, skipped,
+        )
 
 
 class WorkerService:
@@ -564,17 +607,35 @@ class WorkerService:
         all_related_tasks = [task] + valid_group_tasks
         # 已知取不到消息的会话：冷却期内直接失败，不再打 Telegram API。
         if _source_unreachable.in_cooldown(chat_id):
+            if _source_unreachable.record_skipped(chat_id) == 1:
+                logger.warning(
+                    "[Fetch] chat=%s 仍处于「会话不可访问」冷却期，期间任务直接判失败，"
+                    "不再请求 Telegram",
+                    chat_id,
+                )
             await self._fail_group(
                 all_related_tasks, "Source unreachable (cooldown: 会话不可访问)"
             )
             return ([], [])
 
-        messages = await get_messages_queued(self.client, chat_id, ids=all_message_ids)
+        try:
+            messages = await get_messages_queued(self.client, chat_id, ids=all_message_ids)
+        except Exception as e:
+            # 只有「这个会话本身读不到」（ChannelPrivate / PeerIdInvalid 这类访问级失败）
+            # 才算会话不可访问；消息级错误（MessageIdInvalid 之类）不在这里计数。
+            if _is_chat_access_error(e):
+                _entered, _misses = _source_unreachable.record_miss(chat_id)
+                if _entered:
+                    logger.error(
+                        "[Fetch] chat=%s 连续 %d 次访问被拒（%s），判定「会话不可访问」，"
+                        "冷却 %d 分钟内不再请求 Telegram（请检查账号是否已退出/被限制该会话）",
+                        chat_id, _misses, type(e).__name__, int(_source_unreachable.cooldown // 60),
+                    )
+            raise
 
         # [FIX] 区分「调用没成功」和「消息确实不存在」：
-        # run_guarded_operation 在熔断/超时/限速用尽后会返回 None，而 Telethon 对已删除
-        # 的消息返回 [None, None]。原来两者都落到 "Source message not found" 永久失败，
-        # 于是可重试的传输故障被当成数据不存在——线上 ~150 条/小时。
+        # run_guarded_operation 在熔断/超时/限速用尽后会抛异常（上面已 re-raise），
+        # 而 Telethon 对已删除的消息返回 TotalList（整列 None 或空列表）。
         if messages is None:
             logger.warning(
                 f"[Fetch] 取消息未成功（返回 None，可重试）chat={chat_id} "
@@ -591,25 +652,50 @@ class WorkerService:
             valid_messages = [messages]
 
         if not valid_messages:
-            _entered, _misses = _source_unreachable.record_miss(chat_id)
-            if _entered:
-                logger.error(
-                    "[Fetch] chat=%s 连续 %d 次取不到源消息，判定「会话不可访问」，"
-                    "冷却 15 分钟内不再请求 Telegram（请检查账号是否已退出/被限制该会话）",
-                    chat_id, _misses,
-                )
-            _should, _suppressed = _source_miss_limiter.should_log(chat_id)
-            if _should:
-                _extra = f"（近 5 分钟同类告警另有 {_suppressed} 次）" if _suppressed else ""
-                logger.warning(
-                    f"[Fetch] 源消息确实不存在 chat={chat_id} ids={len(all_message_ids)} "
-                    f"原始返回={type(messages).__name__} 条目={len(messages) if isinstance(messages, list) else 1}"
-                    f"{_extra}"
-                )
+            # Telegram 的两种「什么都没有」形态，诊断和处置必须分开看：
+            #  形态 A `[None, ...]`：Telegram 明确回了 MessageEmpty（Telethon 转成 None），
+            #      即「这些 id 的消息不在」—— 源消息在 worker 取之前被删/被撤回，日常业务结果。
+            #      13 天 5000+ 条，chat -1002146561116 因此被误判 11 次、每次冷却 15 分钟，
+            #      冷却期内该会话的**正常**消息被成批判失败。现在只计数 + 低频 INFO，
+            #      **不再**计入「会话不可访问」。
+            #  形态 B `[]`（TotalList 长度 0）：Telegram 对这批 id 没回任何消息对象 ——
+            #      线上只在 12-04 磁盘满事故里出现过（134 次，同一个 chat），
+            #      处置保持原样（仍计入会话不可访问 + 低频 WARNING），只是日志写清形态。
+            _is_empty_list = isinstance(messages, list) and len(messages) == 0
+            if _is_empty_list:
+                _entered, _misses = _source_unreachable.record_miss(chat_id)
+                if _entered:
+                    logger.error(
+                        "[Fetch] chat=%s 连续 %d 次取不到源消息（空列表），判定「会话不可访问」，"
+                        "冷却 %d 分钟内不再请求 Telegram（请检查账号是否已退出/被限制该会话）",
+                        chat_id, _misses, int(_source_unreachable.cooldown // 60),
+                    )
+                _key = ("empty_list", chat_id)
+                _should, _suppressed = _source_gone_limiter.should_log(_key)
+                if _should:
+                    _extra = f"；本期内另有 {_suppressed} 次已合并" if _suppressed else ""
+                    logger.warning(
+                        f"[Fetch] 取消息返回空列表 chat={chat_id} ids={len(all_message_ids)} "
+                        f"原始返回={type(messages).__name__} 条目=0 "
+                        f"累计={_source_gone_limiter.total(_key)}{_extra}"
+                    )
+            else:
+                # 请求是成功的（Telegram 回了「这些消息不在」）→ 会话可达，清掉访问失败的账。
+                _note_chat_reachable(chat_id)
+                _key = ("message_gone", chat_id)
+                _should, _suppressed = _source_gone_limiter.should_log(_key)
+                if _should:
+                    _extra = f"；本期内另有 {_suppressed} 次已合并" if _suppressed else ""
+                    logger.info(
+                        f"[Fetch] 源消息确实不存在(正常业务结果：消息被删/不可见) chat={chat_id} "
+                        f"ids={len(all_message_ids)} 原始返回={type(messages).__name__} "
+                        f"条目={len(messages) if isinstance(messages, list) else 1} "
+                        f"累计={_source_gone_limiter.total(_key)}{_extra}"
+                    )
             await self._fail_group(all_related_tasks, "Source message not found")
             return ([], [])
 
-        _source_unreachable.record_success(chat_id)
+        _note_chat_reachable(chat_id)
         return (all_related_tasks, valid_messages)
 
     # ------------------------------------------------------------------
@@ -682,7 +768,7 @@ class WorkerService:
             await self._retry_group(all_related_tasks, e, log)
             return False
         except PermanentError as e:
-            log.error("task_permanent_error", error=str(e), error_type="Permanent")
+            self._log_permanent_failure(e, log, task=task)
             await self._fail_group(all_related_tasks, str(e))
             return False
         return True
@@ -709,7 +795,7 @@ class WorkerService:
             await self._retry_group(all_related_tasks, e, log)
             return False
         except PermanentError as e:
-            log.error("task_permanent_error", error=str(e), error_type="Permanent")
+            self._log_permanent_failure(e, log, task=task)
             await self._fail_group(all_related_tasks, str(e))
             return False
         return True
@@ -751,7 +837,7 @@ class WorkerService:
             await self._retry_group(all_related_tasks, e, log)
             return False
         except PermanentError as e:
-            log.error("task_permanent_error", error=str(e), error_type="Permanent")
+            self._log_permanent_failure(e, log, task=task)
             await self._fail_group(all_related_tasks, str(e))
             return False
         return True
@@ -778,8 +864,7 @@ class WorkerService:
         elif isinstance(e, PermanentError):
             # [FIX] 永久失败是业务结果（源消息被删 / 无权访问 / 目标拒收），不是程序 bug。
             # 之前用 error + exc_info 打全栈，一天能刷出几百行 ERROR，真正的 bug 反而被埋掉。
-            log.warning(f"任务永久失败: 错误={str(e)[:200]}, 类型=Permanent, "
-                        f"规则ID={task.rule_id if hasattr(task, 'rule_id') else 'N/A'}")
+            self._log_permanent_failure(e, log, task=task)
             await self._fail_group(all_tasks, str(e))
         elif _is_expected_skip_error(e):
             # 频道私有 / 源消息被删 / 时间戳过旧：重试一万次也不会好，记 WARNING 直接标记失败
@@ -792,6 +877,26 @@ class WorkerService:
             log.exception(f"任务未处理错误: 错误={str(e)}, 任务ID={short_id(task.id)}, 任务类型={task.task_type}, 来源={chat_display}({chat_id}), 消息ID={msg_id}")
             await self._fail_group(all_tasks, f"Unhandled: {str(e)}")
 
+    def _log_permanent_failure(self, error, log, task=None):
+        """永久失败的统一日志出口：WARNING + 按 (错误类型, 错误文本) 聚合。
+
+        永久失败是业务结果（源消息被删 / 目标拒收 / 无权限），不是程序 bug：
+        线上一次 `MessageIdInvalid` 曾让 worker 在这一条上打 ERROR，再叠上 sender
+        的两条 ERROR 与 pipeline 每一层的 ERROR，单次失败 18 行、13 天 3 次失败就
+        把真错误盖住。这里降到 WARNING，同一类永久失败 5 分钟只报一次，其余次数
+        合并进下一条（不丢计数，只是不再一人一行）。
+        """
+        key = (type(error).__name__, str(error)[:160])
+        should_log, suppressed = _permanent_failure_limiter.should_log(key)
+        if not should_log:
+            return
+        extra = (f"；近 5 分钟另有 {suppressed} 次同类永久失败已合并"
+                 if suppressed else "")
+        task_info = f"，任务ID={short_id(task.id)}" if task is not None else ""
+        log.warning(
+            f"任务永久失败(已直接判失败，不重排): 错误={str(error)[:200]}{task_info}"
+            f"，同类累计={_permanent_failure_limiter.total(key)}{extra}"
+        )
 
     # ... Helper methods stay same ...
 
